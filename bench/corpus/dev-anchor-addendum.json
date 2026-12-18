@@ -1,0 +1,3 @@
+[
+  {"case":"D18","option":0,"intentIndex":0,"file":"k42","anchor":["after",1],"evidence":"The first line of doc/help.txt remains restoreCopy after previewSheet is appended. This tests grounding of the pre-existing topic in shared context, not a new changed line."}
+]

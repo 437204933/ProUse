@@ -1,0 +1,8 @@
+import { schedule, cancelRetry } from './timer';
+
+export function retry() {
+  schedule(run);
+}
+export function stop() {
+  cancelRetry();
+}

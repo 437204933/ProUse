@@ -1,0 +1,724 @@
+//! Read a single package. Never walk the source workspace. The private copy
+//! owns all mutable state and uses atomic replacement on the same filesystem.
+use crate::{model::*, session::Session};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+static NONCE: AtomicU64 = AtomicU64::new(0);
+fn stamp() -> String {
+    format!(
+        ".stage-{}-{}",
+        std::process::id(),
+        NONCE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+// Path::exists follows links and incorrectly treats a dangling link as absent.
+fn present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(!meta.is_symlink(), "阅读记录中有符号链接，已停止访问");
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+fn private_dir(path: &Path) -> Result<()> {
+    if !present(path)? {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)?;
+    }
+    checked_dir(path)
+}
+fn create(path: &Path, bytes: &[u8], flush: bool) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .mode(0o600)
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    f.write_all(bytes)?;
+    if flush {
+        f.sync_data()?;
+    }
+    Ok(())
+}
+fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("缺少保存目录")?;
+    checked_dir(parent)?;
+    let tmp = parent.join(stamp());
+    let res = create(&tmp, bytes, true).and_then(|_| {
+        fs::rename(&tmp, path)?;
+        Ok(())
+    });
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res.context("保存失败，请检查可用空间和目录权限后重试")
+}
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    checked_file(path)?;
+    let file = File::open(path)?;
+    // Do not include serde's offending input snippet in diagnostics.
+    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| {
+        anyhow::anyhow!(
+            "清单或本机状态格式不正确，第 {} 行第 {} 列。检查必填字段及版本",
+            e.line(),
+            e.column()
+        )
+    })
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Recent {
+    pub snapshot_id: String,
+    pub title: String,
+    pub files: usize,
+}
+#[derive(Clone)]
+pub struct Store {
+    root: PathBuf,
+    legacy: Option<PathBuf>,
+}
+pub struct Book {
+    pub snapshot: Snapshot,
+    pub session: Session,
+}
+impl Book {
+    pub fn save(&self) -> Result<()> {
+        atomic(
+            &self.snapshot.folder.join("session.json"),
+            &serde_json::to_vec(&self.session)?,
+        )
+    }
+    /// Confirmation is transactional. The view keeps its editable draft and
+    /// previous confirmed version if a write cannot be committed.
+    pub fn commit(&mut self) -> Result<()> {
+        let mut next = self.session.clone();
+        next.confirm(&self.snapshot)?;
+        atomic(
+            &self.snapshot.folder.join("session.json"),
+            &serde_json::to_vec(&next)?,
+        )?;
+        self.session = next;
+        Ok(())
+    }
+    pub fn handoff(&self) -> Result<PathBuf> {
+        let path = self.snapshot.folder.join("draft.json");
+        let mut m = self.snapshot.manifest.clone();
+        m.plan = self.session.draft.clone();
+        atomic(&path, &serde_json::to_vec_pretty(&m)?)?;
+        Ok(path)
+    }
+}
+struct Stage(PathBuf);
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root, legacy: None }
+    }
+    pub fn system() -> Self {
+        let base =
+            PathBuf::from(std::env::var_os("HOME").expect("macOS home directory unavailable"))
+                .join("Library/Application Support");
+        Self::in_support(&base, cfg!(debug_assertions))
+    }
+    fn in_support(base: &Path, debug: bool) -> Self {
+        let (current, previous) = if debug {
+            ("ProUse Dev", "Review Reader Dev")
+        } else {
+            ("ProUse", "Review Reader")
+        };
+        Self {
+            root: base.join(current),
+            legacy: Some(base.join(previous)),
+        }
+    }
+    // Never combine two existing libraries. Until the first operation, the
+    // welcome screen may read the previous index without writing anything.
+    fn upgrade_source(&self) -> Result<Option<Self>> {
+        let Some(old) = &self.legacy else {
+            return Ok(None);
+        };
+        if present(&self.root)? || !present(old)? {
+            return Ok(None);
+        }
+        checked_dir(old)?;
+        let index = present(&old.join("recent.json"))?;
+        let snapshots = present(&old.join("Snapshots"))?;
+        if index || snapshots {
+            return Ok(Some(Self::new(old.clone())));
+        }
+        Ok(None)
+    }
+
+    fn pending(&self, id: &str) -> PathBuf {
+        self.root.join(format!(".pending-{id}"))
+    }
+
+    // Freeze the old index and eligible IDs, including copies whose recent
+    // entries were intentionally forgotten. No user package is opened here.
+    fn upgrade(&self) -> Result<()> {
+        let Some(old) = self.upgrade_source()? else {
+            return Ok(());
+        };
+        let parent = self.root.parent().context("无法确定阅读记录目录")?;
+        checked_dir(parent)?;
+        let stage = parent.join(format!(".prouse{}", stamp()));
+        fs::DirBuilder::new().mode(0o700).create(&stage)?;
+        let cleanup = Stage(stage.clone());
+        let next = Self::new(stage);
+        let recent = old.recent()?;
+        if present(&old.snapshots())? {
+            checked_dir(&old.snapshots())?;
+            for entry in fs::read_dir(old.snapshots())? {
+                let entry = entry?;
+                let id = entry.file_name();
+                if let Some(id) = id.to_str().filter(|key| snapshot_key(key)) {
+                    // Only trust the name here. All ownership, schema and byte
+                    // checks happen before the selected snapshot is published.
+                    create(&next.pending(id), id.as_bytes(), true)?;
+                }
+            }
+        }
+        atomic(
+            &next.root.join("recent.json"),
+            &serde_json::to_vec(&recent)?,
+        )?;
+        ensure!(!present(&self.root)?, "阅读目录已由其他进程创建，请重试");
+        fs::rename(&cleanup.0, &self.root).context("导入旧版记录失败，原数据未改动")?;
+        Ok(())
+    }
+
+    // A broken old session must not prevent opening another book. Isolate
+    // each import and leave its marker in place until all checks succeed.
+    fn import_previous(&self, id: &str) -> Result<()> {
+        let Some(previous) = &self.legacy else {
+            return Ok(());
+        };
+        ensure!(snapshot_key(id), "无效的快照 ID");
+        let marker = self.pending(id);
+        if !present(&marker)? {
+            return Ok(());
+        }
+        checked_dir(&self.root)?;
+        checked_file(&marker)?;
+        ensure!(fs::read_to_string(&marker)? == id, "旧版快照索引不符");
+        let target = self.snapshots().join(id);
+        if present(&target)? {
+            // Interrupted after publishing. Never replace a newer local copy.
+            checked_dir(&self.snapshots())?;
+            checked_dir(&target)?;
+            checked_file(&target.join(".owned"))?;
+            ensure!(
+                fs::read_to_string(target.join(".owned"))? == id,
+                "本机副本标记不符"
+            );
+            fs::remove_file(marker)?;
+            return Ok(());
+        }
+        checked_dir(previous)?;
+        let old = previous.join("Snapshots");
+        checked_dir(&old)?;
+        let folder = old.join(id);
+        checked_dir(&folder)?;
+        let owner = folder.join(".owned");
+        checked_file(&owner)?;
+        ensure!(fs::read_to_string(owner)? == id, "旧版副本标记不符");
+        let stage = self.root.join(stamp());
+        fs::DirBuilder::new().mode(0o700).create(&stage)?;
+        let cleanup = Stage(stage.clone());
+        let mut book = Self::new(stage).open(&folder)?;
+        ensure!(
+            book.snapshot.manifest.snapshot_id == id,
+            "旧版快照与目录不符"
+        );
+        let mut saved: Session = read_json(&folder.join("session.json"))?;
+        saved.validate(&book.snapshot)?;
+        book.session = saved;
+        book.save()?;
+        let draft = folder.join("draft.json");
+        if present(&draft)? {
+            checked_file(&draft)?;
+            create(
+                &book.snapshot.folder.join("draft.json"),
+                &fs::read(draft)?,
+                true,
+            )?;
+        }
+        private_dir(&self.snapshots())?;
+        ensure!(!present(&target)?, "快照已由其他进程导入，请重试");
+        fs::rename(&book.snapshot.folder, target).context("导入旧快照失败，原数据未改动")?;
+        drop(cleanup);
+        fs::remove_file(marker)?;
+        Ok(())
+    }
+
+    fn snapshots(&self) -> PathBuf {
+        self.root.join("Snapshots")
+    }
+    pub fn recent(&self) -> Result<Vec<Recent>> {
+        if let Some(old) = self.upgrade_source()? {
+            return old.recent();
+        }
+        let p = self.root.join("recent.json");
+        if !present(&p)? {
+            return Ok(vec![]);
+        }
+        checked_dir(&self.root)?;
+        let recent: Vec<Recent> = read_json(&p)?;
+        ensure!(
+            recent.iter().all(|r| snapshot_key(&r.snapshot_id)),
+            "最近阅读索引无效"
+        );
+        Ok(recent)
+    }
+    pub fn path(&self, id: &str) -> Result<PathBuf> {
+        ensure!(snapshot_key(id), "无效的快照 ID");
+        Ok(self.snapshots().join(id).join("manifest.json"))
+    }
+    fn remember(&self, m: &Manifest) -> Result<()> {
+        let mut recent = self.recent()?;
+        recent.retain(|item| item.snapshot_id != m.snapshot_id);
+        recent.insert(
+            0,
+            Recent {
+                snapshot_id: m.snapshot_id.clone(),
+                title: m.title.clone(),
+                files: m.files.len(),
+            },
+        );
+        atomic(
+            &self.root.join("recent.json"),
+            &serde_json::to_vec(&recent)?,
+        )
+    }
+    pub fn forget(&self, id: &str, remove_copy: bool) -> Result<()> {
+        self.upgrade()
+            .context("导入旧版阅读记录失败，未更改旧副本")?;
+        let mut recent = self.recent()?;
+        ensure!(
+            recent.iter().any(|item| item.snapshot_id == id),
+            "找不到最近阅读条目"
+        );
+        let target = self.path(id)?.parent().unwrap().to_owned();
+        checked_dir(&self.root)?;
+        if remove_copy {
+            // Validate both objects before deleting either one. A stale
+            // migration marker can coexist with a copy after an interrupted quit.
+            let marker = self.pending(id);
+            let pending = self.legacy.is_some() && present(&marker)?;
+            if pending {
+                checked_file(&marker)?;
+                ensure!(
+                    fs::read_to_string(&marker)? == id,
+                    "旧版快照索引不符，已取消清理"
+                );
+            }
+            let copied = present(&target)?;
+            if copied {
+                checked_dir(&self.snapshots())?;
+                checked_dir(&target)?;
+                checked_file(&target.join(".owned"))?;
+                ensure!(
+                    fs::read_to_string(target.join(".owned"))? == id,
+                    "未识别到应用副本，已取消清理"
+                );
+            }
+            if pending {
+                fs::remove_file(marker)?;
+            }
+            if copied {
+                fs::remove_dir_all(target)?;
+            }
+        }
+        recent.retain(|item| item.snapshot_id != id);
+        atomic(
+            &self.root.join("recent.json"),
+            &serde_json::to_vec(&recent)?,
+        )
+    }
+
+    /// Validate every byte before exposing a snapshot. Repeated references are
+    /// verified once at import and checked again on the lazy file-open path.
+    pub fn open(&self, input: &Path) -> Result<Book> {
+        self.upgrade()
+            .context("导入旧版阅读记录失败，未更改旧副本")?;
+        let manifest_path = if input.is_dir() {
+            input.join("manifest.json")
+        } else {
+            input.to_owned()
+        };
+        ensure!(
+            manifest_path
+                .file_name()
+                .is_some_and(|n| n == "manifest.json"),
+            "请选择阅读包里的 manifest.json 或包目录"
+        );
+        let source = manifest_path.parent().context("找不到包目录")?;
+        let source = if source.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            source
+        };
+        let recent_id = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|id| snapshot_key(id) && source.parent() == Some(self.snapshots().as_path()));
+        if let Some(id) = recent_id {
+            self.import_previous(id)
+                .with_context(|| format!("无法导入旧快照 {}，旧版记录已保留", &id[2..10]))?;
+        }
+        checked_dir(source)?;
+        let mut m: Manifest = read_json(&manifest_path).context("无法读取 manifest.json")?;
+        m.check()?;
+        if let Some(id) = recent_id {
+            ensure!(m.snapshot_id == id, "本机快照与目录不符");
+        } else {
+            self.import_previous(&m.snapshot_id)
+                .context("无法导入同一快照的旧进度，旧版记录已保留")?;
+        }
+        let folder = self.snapshots().join(&m.snapshot_id);
+        let existing = present(&folder)?;
+        let local = existing && source.canonicalize()? == folder.canonicalize()?;
+        if existing {
+            checked_dir(&self.root)?;
+            checked_dir(&self.snapshots())?;
+            checked_dir(&folder)?;
+            checked_file(&folder.join(".owned"))?;
+            ensure!(
+                fs::read_to_string(folder.join(".owned"))? == m.snapshot_id,
+                "本机副本标记不符"
+            );
+        }
+        let mut details = BTreeMap::new();
+        let mut staging = None;
+        if !local {
+            private_dir(&self.root)?;
+            private_dir(&self.snapshots())?;
+            let path = self.snapshots().join(stamp());
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            staging = Some(Stage(path.clone()));
+            private_dir(&path.join("blobs"))?;
+        }
+        for f in &m.files {
+            for (s, h) in f.refs().into_iter().enumerate() {
+                let Some(h) = h else {
+                    continue;
+                };
+                if details.contains_key(h) {
+                    continue;
+                }
+                let bytes = read_blob(source, h).with_context(|| {
+                    format!(
+                        "{} · {}侧数据异常",
+                        f.path(),
+                        if s == 0 { "旧" } else { "新" }
+                    )
+                })?;
+                if let Some(tmp) = &staging {
+                    create(&tmp.0.join("blobs").join(h), &bytes, false)?;
+                }
+                details.insert(h.to_owned(), Metadata::from_bytes(&bytes));
+            }
+        }
+        let candidate = if existing && !local {
+            let original: Manifest = read_json(&folder.join("manifest.json"))
+                .context("本机快照清单损坏，先保留进度并检查副本")?;
+            original.check()?;
+            ensure!(
+                original.snapshot_id == m.snapshot_id && original.key() == m.key(),
+                "相同快照 ID 对应不同清单"
+            );
+            let mut incoming = m.plan;
+            m = original;
+            let original_plan = std::mem::take(&mut m.plan);
+            // Structural checks on the incoming plan precede any repair.
+            let check = Snapshot::new(m.clone(), folder.clone(), details.clone())?;
+            incoming.validate_refs(&check)?;
+            m.plan = original_plan;
+            Some(incoming)
+        } else {
+            None
+        };
+        let snap = Snapshot::new(m, folder.clone(), details)?;
+        let mut session = if existing {
+            let mut saved: Session = read_json(&folder.join("session.json"))
+                .context("无法恢复本机进度，原数据已保留")?;
+            saved.validate(&snap)?;
+            saved
+        } else {
+            Session::initial(&snap)
+        };
+        if let Some(plan) = candidate {
+            session.receive(plan);
+        }
+        if let Some(tmp) = &staging {
+            if existing {
+                checked_dir(&folder.join("blobs"))?;
+                for hash in snap.details.keys() {
+                    if read_blob(&folder, hash).is_err() {
+                        let path = folder.join("blobs").join(hash);
+                        if path.is_dir() {
+                            bail!("本机内容位置异常，未覆盖目录");
+                        }
+                        fs::rename(tmp.0.join("blobs").join(hash), path)?;
+                    }
+                }
+                atomic(&folder.join("session.json"), &serde_json::to_vec(&session)?)?;
+            } else {
+                create(
+                    &tmp.0.join(".owned"),
+                    snap.manifest.snapshot_id.as_bytes(),
+                    true,
+                )?;
+                create(
+                    &tmp.0.join("manifest.json"),
+                    &serde_json::to_vec(&snap.manifest)?,
+                    true,
+                )?;
+                create(
+                    &tmp.0.join("session.json"),
+                    &serde_json::to_vec(&session)?,
+                    true,
+                )?;
+                fs::rename(&tmp.0, &folder).context("建立本机快照失败，请重试")?;
+            }
+        }
+        self.remember(&snap.manifest)?;
+        Ok(Book {
+            snapshot: snap,
+            session,
+        })
+    }
+}
+
+#[cfg(test)]
+mod upgrade {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn example() -> &'static Path {
+        Path::new("examples/packages/demo")
+    }
+
+    #[test]
+    fn upgrade_keeps_manual_progress_without_sharing_writes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let old = Store::new(base.join("Review Reader"));
+        let mut original = old.open(example())?;
+        let key = original.snapshot.manifest.snapshot_id.clone();
+        let id = original.snapshot.sorted[0].clone();
+        original.session.read_file_ids.insert(id.clone());
+        original.save()?;
+        let draft = original.handoff()?;
+        let old_state = original.snapshot.folder.join("session.json");
+        let before = fs::read(&old_state)?;
+        let new = Store::in_support(base, false);
+        assert_eq!(new.root, base.join("ProUse"));
+        assert_eq!(new.recent()?[0].snapshot_id, key);
+        assert!(!new.root.exists());
+        let mut copy = new.open(&new.path(&key)?)?;
+        assert_eq!(copy.snapshot.folder, new.snapshots().join(&key));
+        assert!(copy.session.read_file_ids.contains(&id));
+        assert_eq!(
+            fs::read(&draft)?,
+            fs::read(copy.snapshot.folder.join("draft.json"))?
+        );
+        copy.session.read_file_ids.clear();
+        copy.save()?;
+        assert_eq!(fs::read(old_state)?, before);
+        original.save()?;
+        assert!(new.open(example())?.session.read_file_ids.is_empty());
+        new.forget(&key, true)?;
+        assert!(new.recent()?.is_empty());
+        assert!(old.path(&key)?.exists());
+        assert_eq!(old.recent()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn never_merge_libraries_or_resurrect_forgotten_snapshots() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let old = Store::new(base.join("Review Reader"));
+        let key = old.open(example())?.snapshot.manifest.snapshot_id.clone();
+        old.forget(&key, false)?;
+        let new = Store::in_support(base, false);
+        assert!(Store::in_support(base, true).upgrade_source()?.is_none());
+        new.upgrade()?;
+        assert!(new.pending(&key).is_file());
+        assert!(new.recent()?.is_empty());
+        old.open(example())?;
+        assert!(Store::in_support(base, false).recent()?.is_empty());
+        assert_eq!(old.recent()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_copy_leaves_legacy_files_and_no_partial_destination() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let old = Store::new(base.join("Review Reader"));
+        let book = old.open(example())?;
+        let session = book.snapshot.folder.join("session.json");
+        fs::rename(&session, session.with_extension("saved"))?;
+        symlink(session.with_extension("saved"), &session)?;
+        let new = Store::in_support(base, false);
+        assert!(new.open(example()).is_err());
+        let key = &book.snapshot.manifest.snapshot_id;
+        assert!(!new.path(key)?.exists());
+        assert!(new.pending(key).is_file());
+        assert_eq!(fs::read_dir(&new.root)?.count(), 2);
+        assert!(session.is_symlink());
+        assert_eq!(old.recent()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_rejects_dangling_and_live_symlinks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let old = base.join("Review Reader");
+        let new = Store::in_support(base, false);
+        fs::create_dir(base.join("other"))?;
+        fs::write(base.join("other/recent.json"), "[]")?;
+        symlink(base.join("other"), &old)?;
+        assert!(new.upgrade_source().is_err());
+        fs::remove_file(&old)?;
+        fs::create_dir(&old)?;
+        symlink(base.join("other/recent.json"), old.join("recent.json"))?;
+        symlink(base.join("other"), old.join("Snapshots"))?;
+        assert!(new.upgrade_source().is_err());
+        fs::remove_file(old.join("recent.json"))?;
+        fs::write(old.join("recent.json"), "[]")?;
+        assert!(new.recent().is_err());
+        assert!(new.upgrade().is_err());
+        assert!(!new.root.exists());
+        symlink(base.join("missing"), &new.root)?;
+        assert!(new.upgrade_source().is_err());
+        assert!(new.root.is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_index_and_snapshots_reject_dangling_links_without_publishing() -> Result<()> {
+        for name in ["Snapshots", "recent.json"] {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let old = base.join("Review Reader");
+            fs::create_dir(&old)?;
+            if name == "Snapshots" {
+                fs::write(old.join("recent.json"), "[]")?;
+            }
+            symlink(base.join("missing"), old.join(name))?;
+            let new = Store::in_support(base, false);
+            assert!(new.open(example()).is_err());
+            assert!(!new.root.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_damaged_legacy_book_can_be_retried_without_blocking_others() -> Result<()> {
+        for name in [".owned", "draft.json", "session.json"] {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let old = Store::new(base.join("Review Reader"));
+            let book = old.open(example())?;
+            book.handoff()?;
+            let key = &book.snapshot.manifest.snapshot_id;
+            let bad = book.snapshot.folder.join(name);
+            let backup = base.join("backup");
+            fs::rename(&bad, &backup)?;
+            symlink(base.join("missing"), &bad)?;
+            let new = Store::in_support(base, false);
+            assert!(new.open(&new.path(key)?).is_err());
+            assert!(new.pending(key).exists());
+            assert!(!new.path(key)?.exists());
+            new.forget(key, false)?;
+            assert!(new.recent()?.is_empty());
+            fs::remove_file(&bad)?;
+            fs::rename(&backup, &bad)?;
+            new.open(example())?;
+            assert!(!new.pending(key).exists());
+            assert_eq!(new.recent()?.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_unrelated_legacy_snapshots_do_not_block_a_healthy_book() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path();
+        let old = Store::new(base.join("Review Reader"));
+        let book = old.open(example())?;
+        let not_a_book = format!("s-{}", "0".repeat(64));
+        symlink(base.join("missing"), old.snapshots().join(&not_a_book))?;
+        let new = Store::in_support(base, false);
+        let id = &book.snapshot.manifest.snapshot_id;
+        new.open(&new.path(id)?)?;
+        assert!(new.path(id)?.is_file());
+        assert!(new.pending(&not_a_book).exists());
+        assert!(new.open(&new.path(&not_a_book)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_from_welcome_before_opening_does_not_modify_previous_book() -> Result<()> {
+        for remove in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let base = tmp.path();
+            let old = Store::new(base.join("Review Reader"));
+            let mut book = old.open(example())?;
+            let key = &book.snapshot.manifest.snapshot_id;
+            book.session
+                .read_file_ids
+                .insert(book.snapshot.sorted[0].clone());
+            book.save()?;
+            let new = Store::in_support(base, false);
+            new.forget(key, remove)?;
+            assert!(new.recent()?.is_empty());
+            assert_eq!(new.pending(key).is_file(), !remove);
+            assert_eq!(
+                new.open(example())?.session.read_file_ids.is_empty(),
+                remove
+            );
+            assert_eq!(old.recent()?.len(), 1);
+            assert_eq!(old.open(example())?.session.read_file_ids.len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_migration_marker_cannot_remove_a_local_copy() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let new = Store::in_support(tmp.path(), false);
+        let book = new.open(example())?;
+        let key = &book.snapshot.manifest.snapshot_id;
+        let marker = new.pending(key);
+        fs::write(&marker, "corrupted")?;
+        assert!(new.forget(key, true).is_err());
+        assert!(new.path(key)?.is_file());
+        fs::remove_file(&marker)?;
+        symlink(tmp.path().join("missing"), &marker)?;
+        assert!(new.forget(key, true).is_err());
+        assert!(new.path(key)?.is_file());
+        assert_eq!(new.recent()?.len(), 1);
+        Ok(())
+    }
+}

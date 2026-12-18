@@ -1,0 +1,5 @@
+import { restart } from './timer';
+
+export function onInput(text: string) {
+  restart(() => validate(text));
+}

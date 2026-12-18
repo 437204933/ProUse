@@ -1,0 +1,16 @@
+{
+  "dev": {
+    "cases": 22,
+    "files": 252,
+    "inputs": "3133b9f22a3733d043bdb53f60cb4294c48c4b9ee1f527436b21c3ceba358c56",
+    "truth": "a7a39770f1bab594997e8c27cc409162c0a1a425d19fa86868d7e92243331044",
+    "responses": "5fb67beda945942dab7e0ab01eeea9e9de0d2e55f0deade6518527f30bc8391d"
+  },
+  "holdout": {
+    "cases": 14,
+    "files": 195,
+    "inputs": "794806f4344d90e32dd9a063caf4ae4cb9038393028e05bb3371dc437e02f21b",
+    "truth": "5a508a88a53cba9ecda29cbf9df0b1f024d07ffd758fbc98a9b053533edc50cf",
+    "responses": "5294ca2ab79d9532acf017320c71b7662cd0d11b3e94cab31402e9754d04a56b"
+  }
+}

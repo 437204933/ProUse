@@ -1,0 +1,16 @@
+/.build/
+/target/
+/dist/
+.DS_Store
+**/__pycache__/
+*.pyc
+/private/
+/.local/
+/START.md
+/reports/
+/docs/prouse/ui/icons/
+/docs/prouse/ui/icons-fusion/
+/docs/prouse/ui/0[1-5]*.jpg
+.env
+.env.*
+*.local

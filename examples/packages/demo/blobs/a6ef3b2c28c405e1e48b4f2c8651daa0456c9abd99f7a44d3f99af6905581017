@@ -1,0 +1,63 @@
+let id: number;
+let retryId: number;
+
+export function restart(fn: () => void) {
+  cancel();
+  id = window.setTimeout(fn, 250);
+}
+function cancel() { clearTimeout(id); }
+
+// 计时单位为毫秒
+export const backoff1 = 100;
+export const backoff2 = 200;
+export const backoff3 = 300;
+export const backoff4 = 400;
+export const backoff5 = 500;
+export const backoff6 = 600;
+export const backoff7 = 700;
+export const backoff8 = 800;
+export const backoff9 = 900;
+export const backoff10 = 1000;
+export const backoff11 = 1100;
+export const backoff12 = 1200;
+export const backoff13 = 1300;
+export const backoff14 = 1400;
+export const backoff15 = 1500;
+export const backoff16 = 1600;
+export const backoff17 = 1700;
+export const backoff18 = 1800;
+export const backoff19 = 1900;
+export const backoff20 = 2000;
+export const backoff21 = 2100;
+export const backoff22 = 2200;
+export const backoff23 = 2300;
+export const backoff24 = 2400;
+export const backoff25 = 2500;
+export const backoff26 = 2600;
+export const backoff27 = 2700;
+export const backoff28 = 2800;
+export const backoff29 = 2900;
+export const backoff30 = 3000;
+export const backoff31 = 3100;
+export const backoff32 = 3200;
+export const backoff33 = 3300;
+export const backoff34 = 3400;
+export const backoff35 = 3500;
+export const backoff36 = 3600;
+export const backoff37 = 3700;
+export const backoff38 = 3800;
+export const backoff39 = 3900;
+export const backoff40 = 4000;
+export const backoff41 = 4100;
+export const backoff42 = 4200;
+export const backoff43 = 4300;
+export const backoff44 = 4400;
+export const backoff45 = 4500;
+
+export function schedule(fn: () => void) {
+  retryId = window.setTimeout(fn, 500);
+}
+
+export function cancelRetry() {
+  clearTimeout(retryId);
+}

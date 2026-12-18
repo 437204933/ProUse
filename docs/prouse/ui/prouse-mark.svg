@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="220 220 584 584" width="584" height="584">
+
+  <!-- Rear ghost wireframe sheet (previous snapshot / Before), open cleanly behind foreground P -->
+  <path d="M 378.27 655.19
+           L 313.43 655.19
+           A 45.93 45.93 0 0 1 267.5 609.2600000000001
+           L 267.5 312.08
+           A 45.93 45.93 0 0 1 313.43 266.15
+           L 567.38 266.15
+           A 45.93 45.93 0 0 1 613.31 312.08
+           L 613.31 340.45"
+        fill="none" stroke="#535D70" stroke-width="10.81" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Subtle architectural coordinate ticks -->
+  <line x1="343.15" y1="512.68" x2="380.97" y2="512.68" stroke="#5A6478" stroke-width="6.21" stroke-linecap="round"/>
+  <line x1="440.41" y1="512.68" x2="462.02" y2="512.68" stroke="#5A6478" stroke-width="6.21" stroke-linecap="round"/>
+  <line x1="532.26" y1="697.06" x2="613.31" y2="697.06" stroke="#5A6478" stroke-width="6.21" stroke-linecap="round"/>
+
+  <!-- Foreground architectural monoline P: outer contour + beveled lower foot -->
+  <path d="M 532.26 655.19
+           L 613.31 655.19
+           A 142.51 142.51 0 0 0 613.31 370.16
+           L 412.04 370.16
+           L 412.04 760.55
+           L 493.09 698.41
+           L 493.09 437.7
+           L 613.31 437.7
+           A 74.97 74.97 0 0 1 613.31 587.65
+           L 493.09 587.65"
+        fill="none" stroke="#F5F7FB" stroke-width="12.43" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Fluid quarter-circle arc bridging center node smoothly into left vertical stem -->
+  <path d="M 493.09 587.65 A 81.05 81.05 0 0 0 412.04 668.7"
+        fill="none" stroke="#F5F7FB" stroke-width="12.43" stroke-linecap="round"/>
+
+  <!-- Parallel warm amber-gold precision reading slash extending from center hub -->
+  <line x1="493.09" y1="587.65" x2="617.36" y2="492.38"
+        stroke="#DFB05C" stroke-width="12.97" stroke-linecap="round"/>
+
+</svg>

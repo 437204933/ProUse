@@ -1,0 +1,1076 @@
+use anyhow::{Context as _, Result, ensure};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Theme, ThemeMode,
+    input::{Input, InputEvent, InputState},
+};
+use prouse::{
+    code::{CodeView, Scrolled},
+    model::*,
+    scope::Scope,
+    session::*,
+    storage::*,
+    ui::*,
+};
+use std::{path::PathBuf, time::Duration};
+
+mod dialog;
+mod preview;
+mod reading;
+use dialog::Dialog;
+#[cfg(feature = "qa")]
+pub mod checks;
+
+const CALL: &str = "$prouse 帮我把这次改动按功能整理，先给我看划分，拿不准的地方先问我。";
+enum Pane {
+    Overview,
+    Loading,
+    Code(Entity<CodeView>),
+    Binary,
+    Failed(String),
+}
+pub struct Reader {
+    store: Store,
+    book: Option<Book>,
+    recent: Vec<Recent>,
+    focus: FocusHandle,
+    window: AnyWindowHandle,
+    opening: Option<PathBuf>,
+    retry: Option<PathBuf>,
+    failure: String,
+    save_error: String,
+    message: String,
+    sequence: u64,
+    dialog: Option<Dialog>,
+    validation: String,
+    chosen: Ids,
+    merge_groups: Ids,
+    p: Palette,
+    search: Entity<InputState>,
+    query: String,
+    only_unread: bool,
+    importance: String,
+    selection: Selection,
+    pane: Pane,
+    scroll_generation: u64,
+    dragging: bool,
+    nav: Option<usize>,
+    tree_handle: ScrollHandle,
+    detail_handle: ScrollHandle,
+    short: bool,
+    #[cfg(feature = "qa")]
+    hold_file: Option<async_channel::Receiver<()>>,
+    #[cfg(feature = "qa")]
+    ignored_files: usize,
+}
+impl Reader {
+    pub fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索模块或文件  ⌘F"));
+        cx.subscribe(&search, |v, field, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                v.query = field.read(cx).value().trim().to_lowercase();
+                v.nav = None;
+                v.tree_handle.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.observe_window_appearance(window, |v, w, cx| {
+            if v.book.as_ref().is_none_or(|b| b.session.dark.is_none()) {
+                Theme::sync_system_appearance(Some(w), cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.on_app_quit(|v, cx| {
+            v.persist(cx);
+            async {}
+        })
+        .detach();
+        let (recent, failure) = match store.recent() {
+            Ok(r) => (r, String::new()),
+            Err(e) => (vec![], format!("{e:#}")),
+        };
+        Self {
+            store,
+            book: None,
+            recent,
+            focus,
+            window: window.window_handle(),
+            opening: None,
+            retry: None,
+            failure,
+            save_error: String::new(),
+            message: String::new(),
+            sequence: 0,
+            dialog: None,
+            validation: String::new(),
+            chosen: Ids::new(),
+            merge_groups: Ids::new(),
+            p: Palette::system(window),
+            search,
+            query: String::new(),
+            only_unread: false,
+            importance: String::new(),
+            selection: Selection::default(),
+            pane: Pane::Overview,
+            scroll_generation: 0,
+            dragging: false,
+            nav: None,
+            tree_handle: ScrollHandle::new(),
+            detail_handle: ScrollHandle::new(),
+            short: false,
+            #[cfg(feature = "qa")]
+            hold_file: None,
+            #[cfg(feature = "qa")]
+            ignored_files: 0,
+        }
+    }
+    fn book(&self) -> &Book {
+        self.book.as_ref().expect("reading session")
+    }
+    fn book_mut(&mut self) -> &mut Book {
+        self.book.as_mut().expect("reading session")
+    }
+    fn session(&self) -> &Session {
+        &self.book().session
+    }
+    fn state(&mut self) -> &mut Session {
+        &mut self.book_mut().session
+    }
+    fn snap(&self) -> &Snapshot {
+        &self.book().snapshot
+    }
+    fn scope(&self) -> &Scope {
+        self.session().scope(self.snap())
+    }
+    fn align_scope(&mut self) {
+        let b = self.book_mut();
+        b.session.align_scope(&b.snapshot);
+    }
+    fn toggle_scope(&mut self, cx: &mut Context<Self>) {
+        let enable = !self.session().features_only;
+        if enable
+            && self
+                .selection
+                .file
+                .as_ref()
+                .is_some_and(|id| !self.snap().features.includes(id))
+        {
+            // Capture the old position and invalidate an outstanding load before changing group.
+            self.reset_pane(cx);
+        } else if self.selection.file.is_none() {
+            self.detail_handle = ScrollHandle::new();
+        }
+        self.state().features_only = enable;
+        self.align_scope();
+        self.chosen.clear();
+        self.merge_groups.clear();
+        self.tree_handle = ScrollHandle::new();
+        self.nav = None;
+        self.persist(cx);
+        cx.notify();
+    }
+    fn btn(
+        &self,
+        id: impl Into<ElementId>,
+        title: impl Into<SharedString>,
+        kind: Kind,
+        cx: &Context<Self>,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        button(
+            id,
+            title,
+            kind,
+            self.p,
+            cx.listener(move |v, _, w, cx| {
+                v.focus.focus(w);
+                v.validation.clear();
+                action(v, w, cx);
+                cx.notify();
+            }),
+        )
+    }
+    fn toast(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        self.message = text.into();
+        self.sequence += 1;
+        let stamp = self.sequence;
+        cx.spawn(async move |v, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = v.update(cx, |v, cx| {
+                if v.sequence == stamp {
+                    v.message.clear();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn capture(&mut self, cx: &App) {
+        if let (Some(b), Pane::Code(view), Some(id)) =
+            (&mut self.book, &self.pane, &self.selection.file)
+        {
+            b.session.save_position(id, view.read(cx).top());
+        }
+    }
+    pub fn persist(&mut self, cx: &mut Context<Self>) -> bool {
+        self.capture(cx);
+        if let Some(b) = &self.book
+            && let Err(err) = b.save()
+        {
+            self.save_error = format!("{err:#}");
+            cx.notify();
+            return false;
+        }
+        self.save_error.clear();
+        true
+    }
+    fn reset_pane(&mut self, cx: &App) {
+        self.capture(cx);
+        self.selection.set(None);
+        self.pane = Pane::Overview;
+        self.detail_handle = ScrollHandle::new();
+        self.scroll_generation += 1;
+    }
+    fn clear_filter(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.query.clear();
+        self.only_unread = false;
+        self.importance.clear();
+        self.nav = None;
+        self.search
+            .update(cx, |field, cx| field.set_value("", w, cx));
+    }
+    fn dialog(&mut self, next: Dialog) {
+        self.dialog = Some(next);
+        self.validation.clear();
+    }
+    fn close_dialog(&mut self) {
+        self.dialog = None;
+        self.validation.clear();
+    }
+    fn example(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.parent()?.parent()?.join("Resources/Example")))
+            .filter(|d| d.join("manifest.json").is_file())
+        {
+            self.import(dir, cx);
+            return;
+        }
+        #[cfg(any(debug_assertions, feature = "qa"))]
+        {
+            let dir = PathBuf::from("examples/packages/demo");
+            if dir.join("manifest.json").is_file() {
+                self.import(dir, cx);
+                return;
+            }
+        }
+        self.toast("未找到内置示例。请打开完整的 ProUse.app。", cx);
+    }
+    fn choose(&mut self, cx: &mut Context<Self>) {
+        if self.opening.is_some() {
+            return;
+        }
+        let path = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("打开草案".into()),
+        });
+        cx.spawn(async move |v, cx| {
+            let result = path.await;
+            let _ = v.update(cx, |v, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(p) = paths.into_iter().next() {
+                        v.import(p, cx);
+                    }
+                }
+                Ok(Ok(None)) => (),
+                _ => {
+                    v.failure = "打开文件选择器失败，请重新选择阅读包".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+    pub fn import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.opening.is_some() {
+            self.toast("还在检查上一份阅读包，请稍后重新打开", cx);
+            return;
+        }
+        if !self.persist(cx) {
+            return;
+        }
+        self.opening = Some(path.clone());
+        self.retry = None;
+        self.failure.clear();
+        self.close_dialog();
+        let store = self.store.clone();
+        let handle = self.window;
+        let job = cx
+            .background_executor()
+            .spawn(async move { store.open(&path) });
+        cx.spawn(async move |v, cx| {
+            let result = job.await;
+            let _ = handle.update(cx, |_, window, cx| {
+                v.update(cx, |v, cx| {
+                    let path = v.opening.take();
+                    match result {
+                        Ok(b) => {
+                            v.reset_pane(cx);
+                            v.book = Some(b);
+                            v.recent = v.store.recent().unwrap_or_default();
+                            v.chosen.clear();
+                            v.merge_groups.clear();
+                            v.message.clear();
+                            v.clear_filter(window, cx);
+                            v.focus.focus(window);
+                            Self::appearance(v.session().dark, window, cx);
+                            v.tree_handle = ScrollHandle::new();
+                        }
+                        Err(err) => {
+                            v.failure =
+                                format!("{err:#}。请在「打开草案」中选择整个阅读包目录，确保含有清单和 blobs。若仍失败请重新获取完整阅读包。");
+                            v.retry = path;
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.persist(cx) {
+            self.reset_pane(cx);
+            self.clear_filter(w, cx);
+            self.book = None;
+            Self::appearance(None, w, cx);
+            self.close_dialog();
+            self.failure.clear();
+            self.retry = None;
+            self.message.clear();
+            match self.store.recent() {
+                Ok(r) => self.recent = r,
+                Err(e) => self.failure = format!("{e:#}"),
+            };
+        }
+    }
+    fn switch(&mut self, w: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Session)) {
+        self.reset_pane(cx);
+        self.clear_filter(w, cx);
+        self.chosen.clear();
+        self.merge_groups.clear();
+        self.close_dialog();
+        f(self.state());
+        self.align_scope();
+        self.tree_handle = ScrollHandle::new();
+        self.persist(cx);
+    }
+    fn module(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.reset_pane(cx);
+        self.state().select(id);
+        self.chosen.clear();
+        self.nav = None;
+        self.persist(cx);
+    }
+    fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Plan) -> Result<()>) -> bool {
+        let b = self.book_mut();
+        match b.session.change(&b.snapshot, f) {
+            Ok(()) => {
+                self.chosen.clear();
+                self.merge_groups.clear();
+                self.close_dialog();
+                self.persist(cx);
+                true
+            }
+            Err(e) => {
+                self.validation = format!("{e:#}");
+                false
+            }
+        }
+    }
+    fn confirm(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, error)) = self.session().draft.errors(self.snap()).into_iter().next() {
+            self.module(&id, cx);
+            self.toast(error, cx);
+            return;
+        }
+        match self.book_mut().commit() {
+            Ok(()) => {
+                self.clear_filter(w, cx);
+                self.reset_pane(cx);
+                self.chosen.clear();
+                self.merge_groups.clear();
+                self.message.clear();
+                self.save_error.clear();
+            }
+            Err(e) => {
+                self.save_error = format!("确认失败，旧方案已保留。{e:#}");
+            }
+        }
+    }
+    fn undo(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if self.book.is_none() {
+            return;
+        }
+        if self.scope().active() && self.session().mode == Mode::Draft {
+            self.toast("显示全部文件后可撤销或重做草案调整", cx);
+            return;
+        }
+        if redo {
+            if !self.session().can_redo() {
+                return;
+            }
+            self.state().redo();
+        } else {
+            if !self.session().can_undo_in(self.scope()) {
+                if self.session().can_undo() {
+                    self.toast("上次操作涉及隐藏文件，显示全部后可撤销", cx);
+                }
+                return;
+            }
+            self.state().undo();
+        }
+        self.nav = None;
+        self.chosen.clear();
+        self.merge_groups.clear();
+        self.persist(cx);
+        self.toast(
+            if redo {
+                "已重做"
+            } else {
+                "已撤销上次操作"
+            },
+            cx,
+        );
+    }
+    fn style(&mut self, font: u8, dark: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        self.state().font = font;
+        self.state().dark = dark;
+        if let Pane::Code(view) = &self.pane {
+            view.update(cx, |code, cx| code.style(font as f32, dark, cx));
+        }
+        Self::appearance(dark, window, cx);
+        self.persist(cx);
+    }
+    fn appearance(dark: Option<bool>, window: &mut Window, cx: &mut Context<Self>) {
+        match dark {
+            Some(true) => Theme::change(ThemeMode::Dark, Some(window), cx),
+            Some(false) => Theme::change(ThemeMode::Light, Some(window), cx),
+            None => Theme::sync_system_appearance(Some(window), cx),
+        }
+    }
+    fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        if key == "escape" {
+            if self.dialog.is_some() {
+                self.close_dialog();
+            } else if self.search.read(cx).focus_handle(cx).is_focused(w) {
+                self.focus.focus(w);
+            } else if self.selection.file.is_some() {
+                self.reset_pane(cx);
+                self.persist(cx);
+            }
+            self.focus.focus(w);
+            cx.notify();
+            return;
+        }
+        if self.dialog.is_some()
+            || self.opening.is_some()
+            || self.book.is_none()
+            || !self.focus.is_focused(w)
+        {
+            return;
+        }
+        let mods = e.keystroke.modifiers;
+        if mods.platform {
+            match key {
+                "z" => self.undo(mods.shift, cx),
+                "-" | "=" | "+" | "0" => {
+                    let f = self.session().font;
+                    let next = match key {
+                        "0" => 13,
+                        "-" => f.saturating_sub(1).max(10),
+                        _ => (f + 1).min(24),
+                    };
+                    self.style(next, self.session().dark, w, cx);
+                }
+                _ => return,
+            }
+        } else if self.session().mode != Mode::Draft {
+            self.reading_key(key, cx);
+        }
+        cx.notify();
+    }
+}
+
+fn level(p: Palette, importance: &str) -> Div {
+    badge(
+        format!("重要性 · {}", rank(importance)),
+        match importance {
+            "high" => p.danger,
+            "medium" => p.warn,
+            "low" => p.good,
+            _ => p.faint,
+        },
+    )
+}
+fn logo(edge: f32) -> impl IntoElement {
+    use std::sync::{Arc, LazyLock};
+    static IMAGE: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../assets/ProUse.png").to_vec(),
+        ))
+    });
+    img(IMAGE.clone()).size(px(edge)).flex_none()
+}
+
+impl Reader {
+    fn welcome(&self, cx: &Context<Self>) -> Div {
+        let p = self.p;
+        let recent = col()
+            .w_full()
+            .max_w(px(664.))
+            .min_h_0()
+            .flex_1()
+            .border_t_1()
+            .border_color(p.line)
+            .pt_4()
+            .gap_2()
+            .child(strong("最近阅读", p.weak, 13.).flex_none())
+            .child(
+                col()
+                    .id("recent-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .when(self.recent.is_empty(), |d| {
+                        d.child(
+                            col()
+                                .items_center()
+                                .py_4()
+                                .gap_2()
+                                .child(strong("还没有阅读记录", p.text, 15.))
+                                .child(label(
+                                    "打开本地阅读包或 manifest.json，之后可以从这里继续。",
+                                    p.weak,
+                                    13.,
+                                )),
+                        )
+                    })
+                    .children(self.recent.iter().enumerate().map(|(i, item)| {
+                        let snapshot = item.snapshot_id.clone();
+                        let forget = snapshot.clone();
+                        row()
+                            .flex_none()
+                            .h(px(48.))
+                            .gap_3()
+                            .px_2()
+                            .rounded_md()
+                            .hover(move |s| s.bg(p.raised))
+                            .child(
+                                row()
+                                    .id(("recent", i))
+                                    .flex_1()
+                                    .h_full()
+                                    .gap_3()
+                                    .cursor_pointer()
+                                    .child(
+                                        strong(item.title.clone(), p.text, 14.)
+                                            .min_w_0()
+                                            .truncate(),
+                                    )
+                                    .child(spacer())
+                                    .child(
+                                        label(format!("{} 个文件", item.files), p.weak, 13.)
+                                            .flex_none(),
+                                    )
+                                    .child(
+                                        label(snapshot[2..10].to_string(), p.weak, 12.)
+                                            .font_family("Menlo")
+                                            .flex_none(),
+                                    )
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        if let Ok(path) = v.store.path(&snapshot) {
+                                            v.import(path, cx)
+                                        }
+                                    })),
+                            )
+                            .child(self.btn(
+                                ("forget", i),
+                                "移除",
+                                Kind::Quiet,
+                                cx,
+                                move |v, _, _| v.dialog(Dialog::Forget(forget.clone())),
+                            ))
+                    })),
+            );
+        col()
+            .flex_1()
+            .w_full()
+            .items_center()
+            .bg(p.canvas)
+            .child(
+                col()
+                    .w_full()
+                    .flex_1()
+                    .max_h(px(690.))
+                    .my_auto()
+                    .items_center()
+                    .pt(px(if self.short { 12. } else { 24. }))
+                    .child(logo(if self.short { 98. } else { 124. }))
+                    .child(strong("ProUse", p.text, 30.).flex_none())
+                    .child(
+                        label("先把改动理成章，再一页一页读完。", p.weak, 15.)
+                            .mt_1()
+                            .flex_none(),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .mt_5()
+                            .mb_6()
+                            .gap_3()
+                            .child(
+                                self.btn(
+                                    "open",
+                                    "打开草案…   ⌘O",
+                                    Kind::Primary,
+                                    cx,
+                                    |v, _, cx| v.choose(cx),
+                                )
+                                .h(px(36.))
+                                .px_4(),
+                            )
+                            .child(
+                                self.btn(
+                                    "example",
+                                    "试读示例",
+                                    Kind::Normal,
+                                    cx,
+                                    |v, _, cx| v.example(cx),
+                                )
+                                .h(px(36.))
+                                .px_4(),
+                            ),
+                    )
+                    .child(recent),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .h(px(52.))
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(p.line)
+                    .bg(p.panel)
+                    .px_5()
+                    .gap_3()
+                    .child(strong("在 Agent 对话中使用", p.weak, 12.).flex_none())
+                    .child(label(CALL, p.text, 13.).truncate())
+                    .child(spacer())
+                    .child(self.btn(
+                        "copy-call",
+                        "复制调用示例",
+                        Kind::Normal,
+                        cx,
+                        |v, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(CALL.to_string()));
+                            v.toast("已复制调用示例", cx);
+                        },
+                    )),
+            )
+    }
+
+    fn header(&self, cx: &Context<Self>) -> Div {
+        let p = self.p;
+        let s = self.session();
+        let m = &self.snap().manifest;
+        let draft = s.mode == Mode::Draft;
+        let scope = self.scope();
+        let (n, total) = scope.progress(&self.snap().sorted, &s.read_file_ids);
+        let excluded = &self.snap().features;
+        let preview_only = draft && scope.active();
+        let phase = match s.mode {
+            Mode::Draft => "预拆分方案",
+            Mode::Modules => "按模块阅读",
+            Mode::Flat => "按文件阅读",
+        };
+        row()
+            .h(px(59.))
+            .flex_none()
+            .border_b_1()
+            .border_color(p.line)
+            .px_4()
+            .gap_2()
+            .bg(p.canvas)
+            .child(self.btn(
+                "library",
+                "‹  最近阅读",
+                Kind::Quiet,
+                cx,
+                |v, w, cx| v.home(w, cx),
+            ))
+            .child(div().w(px(1.)).h(px(20.)).bg(p.line))
+            .child(
+                col()
+                    .flex_1()
+                    .pl_2()
+                    .child(strong(m.title.clone(), p.text, 16.).truncate())
+                    .child(
+                        label(
+                            format!(
+                                "{}   ·   {}  →  {}",
+                                m.source_label, m.before_label, m.after_label
+                            ),
+                            p.weak,
+                            11.,
+                        )
+                        .truncate(),
+                    ),
+            )
+            .when(!self.short || !excluded.active(), |bar| {
+                bar.child(badge(phase, p.accent))
+            })
+            .when(excluded.active(), |bar| {
+                bar.child(
+                    col()
+                        .flex_none()
+                        .items_center()
+                        .child(self.btn(
+                            "features-only",
+                            if scope.active() {
+                                "✓ 只看功能改动"
+                            } else {
+                                "只看功能改动"
+                            },
+                            if scope.active() {
+                                Kind::On
+                            } else {
+                                Kind::Normal
+                            },
+                            cx,
+                            |v, _, cx| v.toggle_scope(cx),
+                        ))
+                        .when(scope.active(), |el| {
+                            el.child(label(
+                                match (scope.tests, scope.documents) {
+                                    (n, 0) => format!("已隐藏 {n} 个测试文件"),
+                                    (0, n) => format!("已隐藏 {n} 个文档文件"),
+                                    (tests, docs) => format!("已隐藏测试 {tests} · 文档 {docs}"),
+                                },
+                                p.weak,
+                                11.,
+                            ))
+                        }),
+                )
+            })
+            .when(!draft && total > 0, |bar| {
+                bar.child(
+                    col()
+                        .flex_none()
+                        .gap_1()
+                        .w(px(100.))
+                        .child(strong(format!("已读 {n} / {total}"), p.text, 12.))
+                        .child(
+                            div().w_full().h(px(4.)).rounded_full().bg(p.raised).child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(gpui::relative(n as f32 / total.max(1) as f32))
+                                    .bg(p.good),
+                            ),
+                        ),
+                )
+            })
+            .when(!preview_only && total > 0, |bar| {
+                bar.child(self.btn(
+                    "undo",
+                    if s.can_undo() && !s.can_undo_in(scope) {
+                        "撤销…"
+                    } else {
+                        "撤销"
+                    },
+                    if s.can_undo() {
+                        Kind::Normal
+                    } else {
+                        Kind::Disabled
+                    },
+                    cx,
+                    |v, _, cx| v.undo(false, cx),
+                ))
+            })
+            .when(draft && !preview_only, |bar| {
+                bar.child(self.btn(
+                    "redo",
+                    "重做",
+                    if s.can_redo() {
+                        Kind::Normal
+                    } else {
+                        Kind::Disabled
+                    },
+                    cx,
+                    |v, _, cx| v.undo(true, cx),
+                ))
+            })
+            .when(!draft && total > 0, |bar| {
+                bar.child(self.btn(
+                    "mode",
+                    if s.mode == Mode::Modules {
+                        "不拆分"
+                    } else if s.confirmed.is_some() {
+                        "返回模块"
+                    } else {
+                        "返回草案"
+                    },
+                    Kind::Normal,
+                    cx,
+                    |v, w, cx| {
+                        v.switch(w, cx, |s| match s.mode {
+                            Mode::Modules => s.flat(),
+                            _ if s.confirmed.is_some() => s.modules(),
+                            _ => s.adjust(),
+                        })
+                    },
+                ))
+                .when(s.mode == Mode::Modules || s.confirmed.is_some(), |bar| {
+                    bar.child(self.btn(
+                        "edit-plan",
+                        "调整方案",
+                        Kind::Normal,
+                        cx,
+                        |v, w, cx| v.switch(w, cx, Session::adjust),
+                    ))
+                })
+            })
+            .child(self.btn("more", "显示 ▾", Kind::Quiet, cx, |v, _, _| {
+                v.dialog(Dialog::Display)
+            }))
+    }
+    fn notices(&self, cx: &Context<Self>) -> Div {
+        let p = self.p;
+        let mut stack = col().flex_none();
+        if !self.save_error.is_empty() {
+            stack = stack.child(
+                row()
+                    .gap_3()
+                    .bg(p.danger.opacity(0.1))
+                    .px_4()
+                    .py_1()
+                    .child(label(self.save_error.clone(), p.danger, 13.).flex_1())
+                    .child(self.btn(
+                        "retry-save",
+                        "重试保存",
+                        Kind::Normal,
+                        cx,
+                        |v, _, cx| {
+                            v.persist(cx);
+                        },
+                    )),
+            );
+        }
+        if !self.failure.is_empty() {
+            stack = stack.child(
+                row()
+                    .gap_3()
+                    .bg(p.danger.opacity(0.1))
+                    .px_4()
+                    .py_2()
+                    .child(label(self.failure.clone(), p.danger, 13.).flex_1())
+                    .when(self.retry.is_some(), |bar| {
+                        bar.child(self.btn(
+                            "retry-open",
+                            "重试导入",
+                            Kind::Normal,
+                            cx,
+                            |v, _, cx| {
+                                if let Some(path) = v.retry.take() {
+                                    v.import(path, cx)
+                                }
+                            },
+                        ))
+                    })
+                    .child(self.btn("other", "重新打开", Kind::Normal, cx, |v, _, cx| {
+                        v.choose(cx)
+                    }))
+                    .child(self.btn("back", "返回", Kind::Quiet, cx, |v, _, _| {
+                        v.failure.clear();
+                        v.retry = None;
+                    })),
+            );
+        }
+        if let Some(book) = &self.book
+            && let Some(plan) = &book.session.candidate
+        {
+            let state = if book.session.candidate_is_stale() {
+                "较早或分叉的候选"
+            } else {
+                "新候选"
+            };
+            stack = stack.child(
+                row()
+                    .gap_2()
+                    .bg(p.accent_bg)
+                    .px_4()
+                    .py_1()
+                    .child(
+                        label(
+                            format!(
+                                "{state} v{} · 当前草案 v{} · 确认版 {}",
+                                plan.revision,
+                                book.session.draft.revision,
+                                book.session
+                                    .confirmed
+                                    .as_ref()
+                                    .map_or("尚无".into(), |p| format!("v{}", p.revision))
+                            ),
+                            p.accent,
+                            13.,
+                        )
+                        .flex_1(),
+                    )
+                    .child(
+                        self.btn("candidate", "查看候选", Kind::Normal, cx, |v, _, _| {
+                            v.dialog(Dialog::Candidate)
+                        }),
+                    ),
+            );
+        }
+        if !self.message.is_empty() {
+            stack = stack.child(
+                row()
+                    .px_4()
+                    .py_1()
+                    .bg(p.accent_bg)
+                    .child(
+                        label(self.message.clone(), p.accent, 13.)
+                            .flex_1()
+                            .truncate(),
+                    )
+                    .child(self.btn("dismiss", "知道了", Kind::Quiet, cx, |v, _, _| {
+                        v.message.clear()
+                    })),
+            );
+        }
+        stack
+    }
+}
+
+impl Render for Reader {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.short = f32::from(w.viewport_size().width) < 1120.;
+        self.p = self
+            .book
+            .as_ref()
+            .and_then(|b| b.session.dark)
+            .map(Palette::new)
+            .unwrap_or_else(|| Palette::system(w));
+        let p = self.p;
+        let mut root = col()
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .bg(p.canvas)
+            .text_color(p.text)
+            .text_size(px(14.))
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|v, _: &crate::Choose, _, cx| {
+                if v.dialog.is_none() {
+                    v.choose(cx)
+                }
+            }))
+            .on_action(cx.listener(|v, _: &crate::Find, w, cx| {
+                if v.book.is_some() && v.dialog.is_none() {
+                    v.state().hidden = false;
+                    v.search.update(cx, |s, cx| s.focus(w, cx));
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|v, _: &crate::Quit, _, cx| {
+                if v.persist(cx) {
+                    cx.quit()
+                }
+            }))
+            .on_action(cx.listener(|v, _: &crate::Close, w, cx| {
+                if v.persist(cx) {
+                    w.remove_window()
+                }
+            }))
+            .on_key_down(cx.listener(|v, e, w, cx| v.key(e, w, cx)))
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, cx| {
+                if v.dragging && v.book.is_some() {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        v.dragging = false;
+                        return;
+                    }
+                    let max = (f32::from(w.viewport_size().width) - 560.).clamp(245., 600.);
+                    v.state().sidebar = f32::from(e.position.x).clamp(236., max) as u16;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    if v.dragging {
+                        v.dragging = false;
+                        v.persist(cx);
+                    }
+                }),
+            );
+        if self.book.is_some() {
+            root = root.child(self.header(cx));
+        }
+        root = root.child(self.notices(cx));
+        if self.book.is_none() {
+            root = root.child(self.welcome(cx));
+        } else if self.scope().active() && self.scope().count() == self.snap().sorted.len() {
+            root = root.child(
+                col()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(logo(76.))
+                    .child(strong("没有功能文件", p.text, 20.))
+                    .child(label(
+                        "这份改动仅包含测试或文档，已读状态保持不变。",
+                        p.weak,
+                        14.,
+                    ))
+                    .child(self.btn(
+                        "show-all",
+                        format!("查看全部 {} 个文件", self.scope().count()),
+                        Kind::Primary,
+                        cx,
+                        |v, _, cx| v.toggle_scope(cx),
+                    )),
+            );
+        } else if self.session().mode == Mode::Draft {
+            root = root.child(self.preview(cx));
+        } else {
+            root = root.child(self.reading(cx));
+        }
+        if let Some(d) = &self.dialog {
+            root = root.child(self.render_dialog(d, w, cx));
+        }
+        if self.opening.is_some() {
+            root = root.child(
+                row()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .justify_center()
+                    .bg(p.canvas.opacity(0.91))
+                    .child(strong("正在校验文件，并建立本机副本…", p.weak, 16.)),
+            );
+        }
+        root
+    }
+}
