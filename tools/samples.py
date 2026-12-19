@@ -296,7 +296,6 @@ def create_workspace(project):
     project = project.absolute()
     project.mkdir(mode=0o700)
     spec, data = sample("workspace")
-    manifest = pack.build(spec, data, project / ".prouse" / "search")
     for item in spec["files"]:
         target = project / item["newPath"]
         target.parent.mkdir(exist_ok=True, parents=True)
@@ -307,7 +306,7 @@ def create_workspace(project):
         "// 商品名称\nexport function formatName(name: string) {\n  return name.trim();\n}\n", encoding="utf-8"
     )
     (shared / "unchanged.ts").write_text("export const workspaceOnly = 42;\n")
-    return manifest
+    return pack.build(spec, data, project / ".prouse" / "search")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@
 <p align="center"><strong>先看功能变化，再核对关键代码。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/437204933/ProUse/releases/tag/v0.4.0">下载 macOS 版</a> ·
+  <a href="https://github.com/437204933/ProUse/releases/tag/v0.5.0">下载 macOS 版</a> ·
   <a href="docs/prouse/UI_SPEC.md">界面导览</a> ·
   <a href="skills/prouse/SKILL.md">分组技能</a> ·
   <a href="docs/VERIFICATION.md">验证记录</a>
@@ -20,7 +20,7 @@ ProUse 帮你按需求审查一次代码改动。先用几句话了解这次改�
 
 ## 先试一分钟
 
-从 [0.4.0 发行页](https://github.com/437204933/ProUse/releases/tag/v0.4.0) 下载 Apple Silicon 版 ZIP，解压后打开 `ProUse.app`。应用采用本机临时签名，未经 Apple 公证。若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。使用示例无需网络、账号或 Agent。
+从 [0.5.0 发行页](https://github.com/437204933/ProUse/releases/tag/v0.5.0) 下载 Apple Silicon 版 ZIP，解压后打开 `ProUse.app`。应用采用本机临时签名，未经 Apple 公证。若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。使用示例无需网络、账号或 Agent。
 
 1. 选「试读示例」。商品搜索案例有 3 个功能点，每个只有一句话简介。点「开始阅读」。
 2. 左边选「搜索与结果浏览」。右边会显示 6 个改动文件。点中间第一条检查点，文件树会缩小到搜索入口与历史记录两个文件，并定位到空输入的处理逻辑。
@@ -46,7 +46,13 @@ ln -s "$PWD/tools/prouse" "$HOME/.local/bin/prouse"
 
 在项目根目录或子目录中执行 `prouse`。也可以指定 `prouse /path/to/project` 或 `prouse /path/to/project/.prouse/草稿名`。命令负责打开已有草稿。生成草稿由对话里的 `$prouse` 完成。
 
-工作区草稿位于 `.prouse/<草稿名>/`。包含两侧源文件，按项目保密要求管理。生成器在 `.prouse/` 内创建局部忽略规则，不改根目录的 `.gitignore`。仅审阅远程改动或没有工作区写入授权时，可把包放在项目外。
+### 工作区里保存了什么
+
+`.prouse/<草稿名>/manifest.json` 记录功能、检查点、相对路径和内容指纹。生成时会核对工作区文件与指定版本，内容相同就直接引用。比如新增文件都已在磁盘上时，一份清单就够了。比较两个不同版本时，磁盘里没有的旧内容会合并去重，保存到同目录的 `basis.bin`。超过轻量格式限制时自动写完整包。
+
+- 首次打开前请保留原工作区。路径内容变化且本机没有已核验副本时，应用会提示重新生成，避免误读其他版本。
+- 首次打开成功后，应用在本机保存已核验的两侧内容。切换分支后可以从「最近阅读」继续，手动勾选仍保留。
+- 不要只复制轻量清单。跨机器交付请用项目外的完整包。所有草稿都按源码的保密要求管理。生成器在 `.prouse/` 内添加局部忽略规则，不改根目录的 `.gitignore`。
 
 ## 只看功能改动
 
@@ -74,7 +80,7 @@ ln -s "$PWD/tools/prouse" "$HOME/.local/bin/prouse"
 
 ## 从旧版升级
 
-0.3 的草案可直接打开。旧版细分方案超过 10 项时，预览和阅读页会按相邻标题与共享文件合并展示，保留原有归属、手工调整和已读标记。旧方案的概括可能不够准确，可在「调整方案」中指定同一主功能。
+0.3 和 0.4 的草稿、独立包和已读进度可继续使用。旧版细分方案超过 10 项时，预览和阅读页会按相邻标题与共享文件合并展示，保留原有归属、手工调整和已读标记。旧方案的概括可能不够准确，可在「调整方案」中指定同一主功能。
 
 首次使用 ProUse 时，若本机没有新库，应用会读取 `~/Library/Application Support/Review Reader/` 的最近阅读列表。首次打开某份旧快照时，会在本机校验该快照并复制到独立的 ProUse 目录，保留已读状态、分组草案和进度。
 
@@ -91,6 +97,20 @@ ln -s "$PWD/tools/prouse" "$HOME/.local/bin/prouse"
 > $prouse 把这次改动按输入校验和后台重试准备成草案。计时器在两处共享，测试放进各自功能。只打开预览。
 
 若要补齐编辑后失效的提示，在「调整方案」点「请 Skill 补充」，复制指令回对话。应用自身不会召唤模型。宿主 Agent 负责在授权范围内获取两侧完整内容、读需求、核对事实、必要时问清分歧，并检查生成结果。无全局安装要求。由用户在应用确认最终结构。
+
+### 直接使用本地版本
+
+已有准确的比较版本和功能归属时，使用[轻量方案示例](skills/prouse/references/local.md)。例如一个功能的文件可以只列 `["src/search/", "src/shared/history.ts"]`。目录只展开本次比较的改动。Agent 不需要逐个暂存文件或填写哈希。请用本机可信项目的绝对路径设置 `WORKSPACE`，在项目外的私有目录 `STAGE` 中保存 `outline.json`。从本工程根目录执行以下命令。`BASE`、`HEAD_ID` 分别是已核实且本机已有的完整提交 ID。
+
+```sh
+OUTPUT="$WORKSPACE/.prouse/review-$(date +%Y%m%d-%H%M%S)"
+python3 -B -s skills/prouse/scripts/workspace.py "$STAGE/outline.json" "$OUTPUT" --commits "$BASE" "$HEAD_ID" &&
+  open -a "$PWD/dist/ProUse.app" "$OUTPUT"
+```
+
+比较已指定的本地修改时可用 `--worktree "$BASE"`，比较两个本机目录时可用 `--before-dir "$BEFORE_DIR"`。这两种方式需要在输入中列出完整的变更路径。命令输出的 `pendingGroups` 是引导仍待补充的组数，`transport` 标明工作区草稿或完整包。请先核对功能描述和检查点，再在应用中开始阅读。
+
+### 完整暂存输入与辅助分组
 
 直接打包和校验只需 Python 3.10+ 标准库。辅助分组使用工程私有的 CPython 环境和本地 JS/TS 解析器。可按下方构建说明准备环境。应用本身不加载这些组件。请在源项目外创建本人独占的私有目录（权限 `0700`），读写期间保持目录和内容稳定，不使用符号链接。输出指向尚不存在的新目录。输入清单、答复与修订计划建议用 `stage.json`、`answer.json` 和 `plan.json` 等普通文件名，避免以 `~` 开头、包含冒号、反斜线或控制字符。先设置 `STAGE` 和 `OUTPUT`，分别指向暂存目录和新包目标路径。
 
@@ -134,7 +154,7 @@ export PROUSE_ENV="$PWD/.build/prouse-python"
 host=$(rustc -vV | sed -n 's/^host: //p')
 cargo fetch --locked --target "$host" --manifest-path skills/prouse/scripts/syntax/Cargo.toml
 sh skills/prouse/scripts/build_syntax.sh "$PROUSE_ENV"
-"$PROUSE_ENV/bin/python3" -B -s tests/test_strategy.py -v
+"$PROUSE_ENV/bin/python3" -B -s -m unittest discover -s tests -v
 ```
 
 ## 工程资料
@@ -146,4 +166,4 @@ sh skills/prouse/scripts/build_syntax.sh "$PROUSE_ENV"
 
 ## 使用边界
 
-应用离线读取本地包和已关联工作区，不调用 Git、模型或代码托管平台，不执行被审查代码，不修改业务文件、发评论或合入。工作区索引从所选根目录向下读取 `.gitignore` 和 `.ignore`，忽略上级规则、符号链接、`.prouse`、常见依赖与缓存目录以及部分常见敏感文件名。它不能识别所有机密。只关联允许阅读的目录。深度超过 128 层的子目录不会收录。文本使用 UTF-8，二进制或不可解码内容展示摘要。极端输入触发简化对齐时保留原始行，可见提示以界面为准。语法着色与逐行比对不保证理解语言语义。私有副本含源文件原文，按源项目的保密要求管理。
+应用离线读取本地包和已关联工作区，不调用 Git、模型或代码托管平台，不执行被审查代码，不修改业务文件、发评论或合入。工作区索引从所选根目录向下读取 `.gitignore` 和 `.ignore`，忽略上级规则、符号链接、`.prouse`、常见依赖与缓存目录以及部分常见敏感文件名。比如 `.env.local`、`.netrc`、`.npmrc.backup`、`.ssh/` 和常见密钥会被排除，`.gitignore` 仍可作为普通项目配置处理。路径规则不能识别所有机密。只关联允许阅读的目录。深度超过 128 层的子目录不会收录。文本使用 UTF-8，二进制或不可解码内容展示摘要。极端输入触发简化对齐时保留原始行，可见提示以界面为准。语法着色与逐行比对不保证理解语言语义。私有副本含源文件原文，按源项目的保密要求管理。

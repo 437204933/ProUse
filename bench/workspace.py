@@ -56,7 +56,8 @@ def exercise(trial, baseline):
                 if name == "D09":
                     assert len(m["focus"]) >= 6
             files = reference["files"]
-            content = {p.name: p.read_bytes() for p in (dest / "annotations" / "blobs").iterdir()}
+            content = (new.unpack(dest / "annotations")[1] if hasattr(new, "unpack") else
+                       {p.name: p.read_bytes() for p in (dest / "annotations" / "blobs").iterdir()})
             arms = dict(A=(old, reference, root), B=(new, reference, root),
                         workspace=(new, reference, dest), rich=(new, annotated, dest),
                         initial=(new, annotated, None))
@@ -89,7 +90,8 @@ def exercise(trial, baseline):
                     outputs.append((pack, manifest, out))
             for pack, manifest, out in outputs:
                 assert pack.check(out) == manifest
-                assert {b.name: b.read_bytes() for b in (out / "blobs").iterdir()} == content
+                assert (pack.unpack(out)[1] if hasattr(pack, "unpack") else
+                        {b.name: b.read_bytes() for b in (out / "blobs").iterdir()}) == content
             study[name] = dict(files=len(files), modules=len(modules),
                                outcomes=len({m["feature"]["title"] for m in modules}),
                                linked=sum(len(m["focus"][0]["relatedFileIds"]) for m in modules),

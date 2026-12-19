@@ -2,7 +2,7 @@
 """Compare a private local stage with a freshly published preview. Only print counts.
 
 Use a closed, trusted workspace outside the source project. Supply the stage.json
-file first and a new package directory second. Does not access the original source.
+file first and a new package directory second. Path drafts recheck referenced local files.
 """
 
 import argparse
@@ -33,7 +33,7 @@ def identifier(fields):
 
 def verify(stage, package):
     src, files = pack.read_stage(stage)
-    result = pack.check(package)
+    result, stored_blobs = pack.unpack(package)
     for k in ("title", "sourceLabel", "beforeLabel", "afterLabel"):
         insist(result[k] == src[k])
     by_path = {(item.get("oldPath"), item.get("newPath")): item for item in src["files"]}
@@ -56,7 +56,7 @@ def verify(stage, package):
             insist((raw is None) == (ref is None))
             if raw is not None:
                 insist(digest(raw) == ref)
-                stored = pack.local(package, "blobs/" + ref)
+                stored = stored_blobs[ref]
                 data = stored if isinstance(stored, bytes) else stored.read_bytes()
                 insist(raw == data)
                 sides[side] += 1

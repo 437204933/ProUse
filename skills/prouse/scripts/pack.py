@@ -94,7 +94,7 @@ class PrivateDirectory:
         finally:
             os.close(parent)
 
-    def read(self, name):
+    def read(self, name, *, limit=None, consume=None, allow_nonfile=False):
         require(valid_path(name), "Expected a safe relative path")
         parts = name.split("/")
         full = self.root
@@ -102,11 +102,16 @@ class PrivateDirectory:
         for part in parts[:-1]:
             full = os.path.join(full, part)
             info = os.lstat(full)
+            if allow_nonfile and stat.S_ISREG(info.st_mode):
+                return None  # A regular file replaces the parent directory on this side.
             require(stat.S_ISDIR(info.st_mode), "Expected an ordinary subdirectory")
             parents.append((full, info))
         full = os.path.join(full, parts[-1])
         expected = os.lstat(full)
+        if allow_nonfile and stat.S_ISDIR(expected.st_mode):
+            return None
         require(stat.S_ISREG(expected.st_mode), "Expected a regular file")
+        require(limit is None or expected.st_size <= limit, "File exceeds path-reference limit")
         flags = os.O_RDONLY | os.O_NONBLOCK
         # Darwin treats O_NOFOLLOW_ANY and O_NOFOLLOW as mutually exclusive.
         no_links = getattr(os, "O_NOFOLLOW_ANY", 0)
@@ -119,13 +124,17 @@ class PrivateDirectory:
             )
             require(os.path.samestat(self.identity, os.lstat(self.root)), "Input directory changed")
             with os.fdopen(fd, "rb", closefd=False) as source:
-                data = source.read()
+                if consume is None:
+                    data = source.read() if limit is None else source.read(limit + 1)
+                else:
+                    data = consume(source)
+                consumed = source.tell() if consume is not None else len(data)
             end = os.fstat(fd)
             require(os.path.samestat(self.identity, os.lstat(self.root)), "Input directory changed")
             for parent, info in parents:
                 require(os.path.samestat(info, os.lstat(parent)), "Input subdirectory changed")
             require(
-                len(data) == observed.st_size
+                consumed == observed.st_size
                 and self.version(observed) == self.version(end) == self.version(os.lstat(full)),
                 "Input changed while reading",
             )
@@ -135,7 +144,8 @@ class PrivateDirectory:
 
 
 def local(root, name):
-    return PrivateDirectory(root).read(name)
+    """Read a small host-supplied reply, never a staged source blob."""
+    return PrivateDirectory(root).read(name, limit=MAX_MANIFEST)
 
 
 def line_count(buf):
@@ -248,8 +258,11 @@ def gaps(plan):
         if not questions and not pending:
             missing.add((mid, "focus"))
         for q in questions:
-            if q.get("line") is None and not pending:
-                missing.add((mid, "anchor", q["id"]))
+            if not pending:
+                if q.get("line") is None:
+                    missing.add((mid, "anchor", q["id"]))
+                if not substance(q.get("rationale", "")):
+                    missing.add((mid, "rationale", q["id"]))
         for fid in group["fileIds"]:
             why = substance(group.get("sharedReasons", {}).get(fid, ""))
             reasons.setdefault(fid, []).append((mid, why))
@@ -390,32 +403,306 @@ def validate(manifest, lengths, *, complete=True):
     return manifest
 
 
-def check(path, *, complete=True):
+# The compact wire format is confined to <project>/.prouse/<name>. A null
+# length means the original bytes are available at this relative path. For
+# everything else, the first reference owns a span in the single basis file.
+MAX_PATH_BYTES = 8 * 1024 * 1024
+MAX_MANIFEST = 32 * 1024 * 1024
+MAX_SEGMENT = 64 * 1024 * 1024
+MAX_BASIS = 256 * 1024 * 1024
+SKIP_DIRS = {"node_modules", "target", "__pycache__"}
+
+
+# Reject credential/config families, including nested paths, local overrides
+# and backups. A dotfile's family is its first name, before any suffix.
+PRIVATE_DOTFILES = frozenset({
+    "env", "envrc", "netrc", "npmrc", "pypirc", "git-credentials", "gitconfig",
+    "aws", "docker", "kube", "gnupg", "ssh", "git", "prouse",
+})
+PRIVATE_KEYS = frozenset({"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_ed25519_sk", "id_ecdsa_sk"})
+KEY_EXTENSIONS = frozenset({"pem", "key", "p12", "pfx"})
+BACKUP_SUFFIXES = frozenset({"bak", "backup", "old", "orig", "save", "tmp", "copy", "local"})
+
+
+def _family(name):
+    return name.lstrip(".").partition(".")[0].rstrip("~")
+
+
+def sensitive(path):
+    parts = path.lower().split("/")
+    for part in parts:
+        if part.startswith("."):
+            family = _family(part)
+            if family in PRIVATE_DOTFILES or family.startswith(("env-", "env_")):
+                return True
+    # Keep the leading dot for suffix checks so ".key" is also excluded.
+    if _family(parts[-1]) in PRIVATE_KEYS:
+        return True
+    for suffix in reversed(parts[-1].split(".")[1:]):
+        suffix = suffix.rstrip("~")
+        if suffix and suffix not in BACKUP_SUFFIXES:
+            return suffix in KEY_EXTENSIONS
+    return False
+
+
+def path_source(path):
+    if not valid_path(path):
+        return False
+    parts = path.lower().split("/")
+    return (
+        len(parts) <= 128 and not any(p.startswith(".") for p in parts)
+        and not SKIP_DIRS.intersection(parts[:-1])
+        and not sensitive(path)
+    )
+
+
+def remap(plan, keys, *, ensure_shared=False):
+    def key(value):
+        require(isinstance(value, str) and value in keys, "Unknown file reference in plan")
+        return keys[value]
+
+    result = deepcopy(plan)
+    for group in result["modules"]:
+        require(isinstance(group["fileIds"], list), "Expected a list of file references")
+        group["fileIds"] = [key(f) for f in group["fileIds"]]
+        if ensure_shared or "sharedReasons" in group:
+            group["sharedReasons"] = {key(k): v for k, v in group.get("sharedReasons", {}).items()}
+        for q in group.get("focus", []):
+            q["fileId"] = key(q["fileId"])
+            if "relatedFileIds" in q:
+                require(isinstance(q["relatedFileIds"], list)
+                        and all(isinstance(f, str) and f in keys for f in q["relatedFileIds"]),
+                        "Expected related file keys from the input")
+                q["relatedFileIds"] = [keys[k] for k in q["relatedFileIds"]]
+    return result
+
+
+class LocalData(dict):
+    """Bytes read in this process only. Never infer a checkout match from the input JSON."""
+
+    def __init__(self, observed):
+        super().__init__()
+        self.observed = observed
+
+
+def compact(manifest, content, root, observed):
+    workspace = PrivateDirectory(root)
+    keys, rows, refs, basis = {}, [], {}, []
+    total = 0
+    # Staged plans need at most the current file's temporary checkout bytes.
+    # Direct mode supplies its already verified, per-call checkout instead.
+    for i, item in enumerate(manifest["files"]):
+        keys[item["id"]] = str(i)
+        old, new = item["oldPath"], item["newPath"]
+        row = {"path": new or old}
+        if new and old and old != new:
+            row["oldPath"] = old
+        resident = {} if observed is None else observed
+        # Pure moves reuse the destination, even if the old name has vanished.
+        before_source = new if item["beforeRef"] == item["afterRef"] else old
+        for side, path in (("before", before_source), ("after", new)):
+            h = item[side + "Ref"]
+            if not h:
+                continue
+            if h not in refs:
+                data = content[h]
+                if observed is None and path_source(path) and len(data) <= MAX_PATH_BYTES and path not in resident:
+                    try:
+                        resident[path] = workspace.read(path, limit=MAX_PATH_BYTES)
+                    except (OSError, ValueError):
+                        resident[path] = None
+                if len(data) <= MAX_PATH_BYTES and path_source(path) and resident.get(path) == data:
+                    refs[h] = [h, None]
+                else:
+                    total += len(data)
+                    if len(data) > MAX_SEGMENT or total > MAX_BASIS:
+                        return None  # Preserve large-file support via the portable transport.
+                    refs[h] = [h, len(data)]
+                    basis.append(data)
+            row[side] = refs[h]
+        rows.append(row)
+    wire = dict(manifest, schemaVersion=2, files=rows, plan=remap(manifest["plan"], keys))
+    return encode(wire), basis
+
+
+def workspace_source(path):
+    package = boundary(path)
+    container = package.parent
+    root = container.parent
+    require(container.name == ".prouse" and not package.name.startswith(".")
+            and all(p.casefold() != ".prouse" for p in root.parts),
+            "Open a path draft in its original .prouse/<draft> folder")
+    check_project(root)
+    return PrivateDirectory(root)
+
+
+def preflight(files, plan):
+    """Bound compact-to-long-ID growth before copying the plan or reading source files."""
+    require(isinstance(files, list) and isinstance(plan["modules"], list), "Invalid file or module list")
+    # Every expanded file includes a 66-byte ID, a 64-byte hash and fixed field
+    # names. Each reference adds another 66 bytes. Check exact JSON afterwards.
+    limit = "Expanded manifest exceeds the reader limit"
+    # The reader also serializes required module and question field names,
+    # including the defaults on empty draft modules.
+    remaining = (MAX_MANIFEST - 200 * len(files) - 120 * len(plan["modules"])) // 66
+    require(remaining >= 0, limit)
+    for group in plan["modules"]:
+        members = group["fileIds"]
+        reasons, questions = group.get("sharedReasons", {}), group.get("focus", [])
+        require(isinstance(members, list) and isinstance(reasons, dict) and isinstance(questions, list),
+                "Invalid membership or guidance")
+        remaining -= len(members) + len(reasons) + 2 * len(questions)
+        require(remaining >= 0, limit)
+        require(len(members) <= len(files) and all(isinstance(i, str) for i in members)
+                and len(set(members)) == len(members), "Invalid or duplicate membership")
+        for q in questions:
+            related = q.get("relatedFileIds", [])
+            require(isinstance(related, list) and len(related) < len(members),
+                    "Invalid related file count")
+            remaining -= len(related)
+            require(remaining >= 0, limit)
+            require(all(isinstance(i, str) for i in related) and len(set(related)) == len(related),
+                    "Invalid or duplicate related file")
+
+
+def expand(source, wire, *, verifying=None, expected=None, lengths_only=False):
+    preflight(wire["files"], wire["plan"])
+    workspace = workspace_source(source.root) if verifying is None else verifying
+    keys, files, content, sizes, stored = {}, [], {}, {}, []
+    total = 0
+
+    def accept(h, buf):
+        if expected is not None:
+            # The original was hashed before publishing. Compare every byte again
+            # directly, without retaining a second full copy during verification.
+            require(buf == expected.get(h), "Workspace file changed or local draft is damaged")
+            content[h] = expected[h]
+        else:
+            require(sha(buf) == h, "Workspace file changed or local draft is damaged")
+            content[h] = line_count(buf) if lengths_only else buf
+
+    for i, row in enumerate(wire["files"]):
+        check_fields(row, "path oldPath before after", "path")
+        path = row["path"]
+        require(valid_path(path), "Invalid workspace path")
+        old = row.get("oldPath", path) if "before" in row else None
+        new = path if "after" in row else None
+        require("oldPath" not in row or (new and old != new and valid_path(old)),
+                "Invalid rename path")
+        refs = []
+        before_source = new if row.get("before") == row.get("after") else old
+        for side, name in (("before", before_source), ("after", new)):
+            if name is None:
+                refs.append(None)
+                continue
+            pair = row[side]
+            require(isinstance(pair, list) and len(pair) == 2, "Invalid local reference")
+            h, size = pair
+            require(isinstance(h, str) and DIGEST.fullmatch(h)
+                    and (size is None or type(size) is int and 0 <= size <= MAX_SEGMENT),
+                    "Invalid local fingerprint or length")
+            refs.append(h)
+            if h in sizes:
+                require(sizes[h] == size, "Conflicting local references")
+                continue
+            sizes[h] = size
+            if size is None:
+                require(path_source(name), "Invalid worktree reference")
+                accept(h, workspace.read(name, limit=MAX_PATH_BYTES))
+            else:
+                total += size
+                require(total <= MAX_BASIS, "Supplement too large. Use a portable package")
+                stored.append((h, size))
+        item = entry(old, new, *refs)
+        files.append(item)
+        keys[str(i)] = item["id"]
+
+    def consume(stream):
+        for h, size in stored:
+            buf = stream.read(size)
+            require(len(buf) == size, "Truncated basis file")
+            accept(h, buf)
+        require(not stream.read(1), "Unexpected trailing bytes")
+
+    if stored:
+        source.read("basis.bin", limit=total, consume=consume)
+    else:
+        require(not os.path.lexists(Path(source.root) / "basis.bin"), "Unexpected supplement")
+    manifest = dict(wire, schemaVersion=1, files=files, plan=remap(wire["plan"], keys))
+    if expected is None:
+        check_expanded_size(manifest, len(encode(manifest)))
+    return manifest, content
+
+
+def unpack(path, *, complete=True, lengths_only=False):
     source = PrivateDirectory(path)
-    manifest = json.loads(source.read("manifest.json"))
-    lengths = {}
-    for item in manifest["files"]:
-        for side in ("beforeRef", "afterRef"):
-            ref = item[side]
-            if ref is not None and ref not in lengths:
-                require(isinstance(ref, str) and DIGEST.fullmatch(ref), "Invalid content reference")
-                buf = source.read("blobs/" + ref)
-                require(sha(buf) == ref, "Content hash mismatch")
-                lengths[ref] = line_count(buf)
-    return validate(manifest, lengths, complete=complete)
+    manifest = json.loads(source.read("manifest.json", limit=MAX_MANIFEST))
+    if type(manifest.get("schemaVersion")) is int and manifest["schemaVersion"] == 2:
+        manifest, content = expand(source, manifest, lengths_only=lengths_only)
+    else:
+        check_expanded_size(manifest, len(encode(manifest)))
+        content = {}
+        for item in manifest["files"]:
+            for side in ("beforeRef", "afterRef"):
+                ref = item[side]
+                if ref is not None and ref not in content:
+                    require(isinstance(ref, str) and DIGEST.fullmatch(ref), "Invalid content reference")
+                    buf = source.read("blobs/" + ref)
+                    require(sha(buf) == ref, "Content hash mismatch")
+                    content[ref] = line_count(buf) if lengths_only else buf
+    lengths = content if lengths_only else {h: line_count(buf) for h, buf in content.items()}
+    validate(manifest, lengths, complete=complete)
+    return manifest, content
+
+
+def check(path, *, complete=True):
+    return unpack(path, complete=complete, lengths_only=True)[0]
+
+
+def check_expanded_size(manifest, encoded_bytes):
+    """Allow for serde defaults when the app saves the expanded private manifest."""
+    require(encoded_bytes <= MAX_MANIFEST, "Expanded manifest exceeds the reader limit")
+    plan = manifest["plan"]
+    groups, sources = plan["modules"], plan.get("sources", [])
+    count = sum(len(g.get("focus", [])) for g in groups)
+    # Cheap upper bound for the common case. Only close calls need serialization.
+    if encoded_bytes + 128 + 160 * len(groups) + 96 * count + 24 * len(sources) <= MAX_MANIFEST:
+        return
+    model = dict(parentRevision=None, sources=[], openQuestions=[], preferFlat=False)
+    model.update(plan)
+    model["sources"] = [{"locator": "", **s} for s in sources]
+    model["modules"] = []
+    for group in groups:
+        m = dict(purpose="", scope="", reason="", sourceIds=[], sharedReasons={}, pending=False)
+        m.update(group)
+        m["focus"] = []
+        for question in group.get("focus", []):
+            q = dict(rationale="", side=None, line=None, symbol=None)
+            q.update(question)
+            m["focus"].append(q)
+        model["modules"].append(m)
+    require(len(encode(dict(manifest, plan=model))) <= MAX_MANIFEST,
+            "Expanded manifest exceeds the reader limit")
+
+
+def check_project(root):
+    # Deny these directories (including macOS system aliases) before mkdir.
+    system = Path(root.anchor)
+    var = system / "var"
+    blocked = (system, Path.home(), system / "tmp", var, var / "tmp", Path(tempfile.gettempdir()))
+    require(root.is_absolute() and root.is_dir()
+            and not any(p.is_dir() and root.samefile(p) for p in blocked),
+            "Choose an absolute output path in an existing project directory")
+    # APFS often accepts a different spelling of the same directory.
+    with os.scandir(root) as entries:
+        require(all(e.name == ".prouse" or e.name.casefold() != ".prouse" for e in entries),
+                "Use the exact lowercase .prouse directory")
 
 
 def workspace_output(destination):
     """Only the host-chosen output path can opt in. Never read a root from a manifest."""
     container = destination.parent
-    root = container.parent
-    # Deny these directories (including macOS system aliases) before mkdir.
-    system = Path(destination.anchor)
-    var = system / "var"
-    blocked = (system, Path.home(), system / "tmp", var, var / "tmp", Path(tempfile.gettempdir()))
-    require(destination.is_absolute() and root.is_dir()
-            and not any(p.is_dir() and root.samefile(p) for p in blocked),
-            "Choose an absolute output path in an existing project directory")
+    check_project(container.parent)
     require(valid_path(destination.name) and not destination.name.startswith("."),
             "Choose a visible draft name")
     container.mkdir(mode=0o700, exist_ok=True)
@@ -455,9 +742,8 @@ def verify_copy(package, encoded, content):
         require(source.read("blobs/" + h) == data, "Content changed while writing")
 
 
-def publish(header, files, plan, content, destination, *, previous=None):
-    destination = Path(destination)
-    boundary(destination)
+def publish(header, files, plan, content, destination, *, previous=None, observed=None):
+    destination = boundary(destination)
     require(not destination.exists() and not destination.is_symlink(), "Choose a fresh output directory")
     manifest = {k: header[k] for k in ("title", "sourceLabel", "beforeLabel", "afterLabel")}
     manifest.update(schemaVersion=1, files=files, plan=plan)
@@ -470,21 +756,25 @@ def publish(header, files, plan, content, destination, *, previous=None):
         and not any(g.get("pending") for g in plan["modules"])
     )
     complete = previous is None or final_repair
-    # Validate the serialized representation and every reference before creating
-    # either kind of output directory. Byte-for-byte readback below deliberately
-    # avoids hashing, decoding and validating the same inputs a second time.
+    # Validate the exact plan before creating either kind of output directory.
     encoded = encode(manifest)
     lengths = {}
     for key, blob in content.items():
         require(DIGEST.fullmatch(key) and sha(blob) == key, "Changed source content")
         lengths[key] = line_count(blob)
     checked = validate(json.loads(encoded), lengths, complete=complete)
+    check_expanded_size(checked, len(encoded))
     revision_check(checked, previous)
-    workspace_depth = sum(p.casefold() == ".prouse" for p in destination.absolute().parts)
+    workspace_depth = sum(p.casefold() == ".prouse" for p in destination.parts)
+    basis = None
     if workspace_depth:
         require(workspace_depth == 1 and destination.parent.name == ".prouse",
                 "Use .prouse/<draft-name> directly below the workspace")
         workspace_output(destination)
+        compacted = compact(checked, content, destination.parent.parent, observed)
+        if compacted is not None:
+            encoded, basis = compacted
+        require(len(encoded) <= MAX_MANIFEST, "Workspace manifest too large")
     else:
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     published_parent = boundary(destination.parent)
@@ -492,12 +782,25 @@ def publish(header, files, plan, content, destination, *, previous=None):
     require(stat.S_ISDIR(publish_identity.st_mode), "Expected output directory")
     with tempfile.TemporaryDirectory(prefix=".reader-", dir=destination.parent) as temp:
         package = Path(temp) / "package"
-        (package / "blobs").mkdir(mode=0o700, parents=True)
-        package.chmod(0o700)
-        for h, data in content.items():
-            (package / "blobs" / h).write_bytes(data)
+        package.mkdir(mode=0o700)
         (package / "manifest.json").write_bytes(encoded)
-        verify_copy(package, encoded, content)
+        if basis is not None:
+            saved = PrivateDirectory(package)
+            if basis:
+                with (package / "basis.bin").open("xb") as stream:
+                    stream.writelines(basis)
+            # Verify the real paths and all fallback spans before the atomic rename.
+            # Never publish stale hints when the working tree changed during grouping.
+            raw = saved.read("manifest.json", limit=MAX_MANIFEST)
+            require(raw == encoded, "Manifest changed while writing")
+            restored, chunks = expand(saved, json.loads(raw), verifying=PrivateDirectory(destination.parent.parent),
+                                      expected=content)
+            require(checked == restored and chunks.keys() == content.keys(), "Workspace handoff changed")
+        else:
+            (package / "blobs").mkdir(mode=0o700)
+            for h, data in content.items():
+                (package / "blobs" / h).write_bytes(data)
+            verify_copy(package, encoded, content)
         current = boundary(destination.parent)
         require(
             current == published_parent and os.path.samestat(publish_identity, os.lstat(current)),
@@ -522,24 +825,17 @@ def build(spec, data, destination):
         record = entry(item.get("oldPath"), item.get("newPath"), *refs)
         files.append(record)
         index[key] = record["id"]
-    plan = deepcopy(spec["plan"])
-    for group in plan["modules"]:
-        group["fileIds"] = [index[f] for f in group["fileIds"]]
-        group["sharedReasons"] = {index[f]: why for f, why in group.get("sharedReasons", {}).items()}
-        for hint in group.get("focus", []):
-            hint["fileId"] = index[hint["fileId"]]
-            if "relatedFileIds" in hint:
-                require(isinstance(hint["relatedFileIds"], list)
-                        and all(isinstance(f, str) and f in index for f in hint["relatedFileIds"]),
-                        "Expected related file keys from the input")
-                hint["relatedFileIds"] = [index[f] for f in hint["relatedFileIds"]]
+    preflight(files, spec["plan"])
+    plan = remap(spec["plan"], index, ensure_shared=True)
+    if isinstance(data, LocalData):
+        return publish(spec, files, plan, content, destination, observed=data.observed)
     return publish(spec, files, plan, content, destination)
 
 
 def read_stage(path):
     path = Path(path)
     source = PrivateDirectory(path.parent)
-    spec = json.loads(source.read(path.name))
+    spec = json.loads(source.read(path.name, limit=MAX_MANIFEST))
     keys = set()
     require(isinstance(spec.get("files"), list) and spec["files"], "No files")
     for item in spec["files"]:
@@ -579,7 +875,7 @@ def real_additions(old, new, shared):
             continue
         if q["id"] in prior:
             was = prior[q["id"]]
-            if was.get("line") is None or not was.get("rationale", "").strip():
+            if was.get("line") is None or not substance(was.get("rationale", "")):
                 return True
         elif substance(q["question"]) and (q["fileId"], substance(q["question"])) not in previous:
             return True
@@ -589,8 +885,15 @@ def real_additions(old, new, shared):
 def revise(path, plan_path, destination):
     path, plan_path = Path(path), Path(plan_path)
     source = PrivateDirectory(path.parent)
-    base = json.loads(source.read(path.name))
-    plan = json.loads(local(plan_path.parent, plan_path.name))
+    path = Path(source.root) / path.name
+    base = json.loads(source.read(path.name, limit=MAX_MANIFEST))
+    content = {}
+    if type(base.get("schemaVersion")) is int and base["schemaVersion"] == 2:
+        base, content = expand(source, base)
+    elif path.parent.parent.name == ".prouse" and not os.path.lexists(path.parent / "blobs"):
+        original, content = unpack(path.parent, complete=False)
+        require(base.get("snapshotId") == original["snapshotId"], "Draft belongs to another snapshot")
+    plan = json.loads(PrivateDirectory(plan_path.parent).read(plan_path.name, limit=MAX_MANIFEST))
     previous = base["plan"]
     require(
         plan.get("parentRevision") == previous["revision"] and plan["revision"] == previous["revision"] + 1,
@@ -610,7 +913,6 @@ def revise(path, plan_path, destination):
             plan.get(field, [])[: len(previous.get(field, []))] == previous.get(field, []),
             "Keep prior sources and questions",
         )
-    content = {}
     for f in base["files"]:
         for ref in (f["beforeRef"], f["afterRef"]):
             if ref is not None and ref not in content:
@@ -662,7 +964,8 @@ def revise(path, plan_path, destination):
                     display_name(m["title"]) == display_name(new["title"]) for m in plan["modules"]
                 )
                 == 1
-                and all(q.get("line") is not None for q in new["focus"])
+                and all(q.get("line") is not None and substance(q.get("rationale", ""))
+                        for q in new["focus"])
                 and (extended or real_additions(old, new, shared)),
                 "Do not clear a pending flag without supplying the missing guidance",
             )
@@ -689,7 +992,10 @@ def revise(path, plan_path, destination):
                     "Only supply missing file links to a pending question")
             require(
                 all(
-                    newer.get(k) == v
+                    newer.get(k) == v or (
+                        k == "rationale" and old.get("pending") and not substance(v)
+                        and newer.get(k, "").startswith(v) and substance(newer[k][len(v):])
+                    )
                     for k, v in q.items()
                     if k != "relatedFileIds" and v is not None and (not isinstance(v, str) or v.strip())
                 ),
@@ -708,6 +1014,10 @@ def revise(path, plan_path, destination):
     # Existing membership / name / importance gaps are frozen by choices().
     # The on-disk validation also compares each individual guidance gap.
     return publish(base, base["files"], plan, content, destination, previous=previous)
+
+
+def pending_count(manifest):
+    return sum(bool(g.get("pending")) for g in manifest["plan"]["modules"])
 
 
 def main():
@@ -735,6 +1045,8 @@ def main():
                 snapshotId=result["snapshotId"],
                 files=len(result["files"]),
                 groups=len(result["plan"]["modules"]),
+                pendingGroups=pending_count(result),
+                transport="portable" if (getattr(args, "output", args.input) / "blobs").is_dir() else "workspace",
                 manifest=str(getattr(args, "output", args.input) / "manifest.json"),
             )
         )

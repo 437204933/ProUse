@@ -32,6 +32,7 @@ pub struct Drafts {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Header {
+    schema_version: u32,
     title: String,
     after_label: String,
     snapshot_id: String,
@@ -42,27 +43,87 @@ pub enum Start {
     Workspace(Drafts),
 }
 
-fn project(path: &Path) -> Result<PathBuf> {
+pub(crate) fn project(path: &Path) -> Result<PathBuf> {
     checked_dir(path)?;
     let root = path.canonicalize().context("无法打开工作区")?;
+    let blocked = [
+        std::env::temp_dir(),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/var"),
+        PathBuf::from("/var/tmp"),
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    ];
     ensure!(
         root.parent().is_some()
-            && std::env::var_os("HOME").map(PathBuf::from).as_ref() != Some(&root),
+            && !root.ancestors().any(is_container)
+            && !blocked
+                .iter()
+                .filter_map(|p| p.canonicalize().ok())
+                .any(|p| p == root),
         "请选择具体的项目目录"
     );
     Ok(root)
 }
 
-fn header(package: &Path) -> Result<Draft> {
-    checked_dir(package)?;
-    checked_dir(&package.join("blobs"))?;
-    let file = open_regular(&open_dir(package)?, "manifest.json")?;
-    let modified = file.metadata()?.modified()?;
-    let h: Header = serde_json::from_reader(BufReader::new(file.take(32 * 1024 * 1024)))?;
+fn is_container(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case(".prouse"))
+}
+
+pub(crate) fn check_container_name(root: &Path) -> Result<()> {
+    // A successful stat on default APFS does not guarantee exact spelling.
+    for item in fs::read_dir(root)? {
+        let name = item?.file_name();
+        ensure!(
+            !name.eq_ignore_ascii_case(".prouse") || name == ".prouse",
+            "请使用小写的 .prouse 目录"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn container_root(container: &Path) -> Result<PathBuf> {
     ensure!(
-        snapshot_key(&h.snapshot_id) && !h.title.trim().is_empty(),
+        container.file_name().is_some_and(|s| s == ".prouse"),
+        "请使用小写的 .prouse 目录"
+    );
+    checked_dir(container)?;
+    let root = project(container.parent().context("缺少工作区")?)?;
+    check_container_name(&root)?;
+    Ok(root)
+}
+
+fn read_header(package: &Path) -> Result<(Header, SystemTime)> {
+    checked_dir(package)?;
+    let file = open_regular(&open_dir(package)?, "manifest.json")?;
+    let metadata = file.metadata()?;
+    const LIMIT: u64 = crate::model::MAX_MANIFEST_BYTES as u64;
+    ensure!(metadata.len() <= LIMIT, "清单过大");
+    let header: Header = serde_json::from_reader(BufReader::new(file.take(LIMIT + 1)))?;
+    ensure!(
+        snapshot_key(&header.snapshot_id) && !header.title.trim().is_empty(),
         "无效的草稿"
     );
+    Ok((header, metadata.modified()?))
+}
+
+fn header(package: &Path) -> Result<Draft> {
+    let (h, modified) = read_header(package)?;
+    match h.schema_version {
+        1 => checked_dir(&package.join("blobs"))?,
+        2 => {
+            ensure!(
+                package
+                    .parent()
+                    .and_then(Path::file_name)
+                    .is_some_and(|n| n == ".prouse"),
+                "工作区草稿路径无效"
+            );
+        }
+        _ => anyhow::bail!("不支持此草稿格式"),
+    }
     Ok(Draft {
         path: package.to_owned(),
         title: h.title,
@@ -73,6 +134,7 @@ fn header(package: &Path) -> Result<Draft> {
 
 pub fn drafts(path: &Path) -> Result<Drafts> {
     let root = project(path)?;
+    check_container_name(&root)?;
     let container = root.join(".prouse");
     let mut entries = Vec::new();
     let mut invalid = 0;
@@ -86,7 +148,11 @@ pub fn drafts(path: &Path) -> Result<Drafts> {
         }
         for entry in fs::read_dir(&container)? {
             let item = entry?;
-            if item.file_name().to_string_lossy().starts_with('.') || item.file_name() == "blobs" {
+            // A legacy flat draft stores its payload under blobs. A named
+            // draft called blobs is also valid if it carries its own manifest.
+            if item.file_name().to_string_lossy().starts_with('.')
+                || (item.file_name() == "blobs" && !item.path().join("manifest.json").is_file())
+            {
                 continue;
             }
             if !item.file_type()?.is_dir() {
@@ -107,6 +173,12 @@ pub fn drafts(path: &Path) -> Result<Drafts> {
 }
 
 pub fn discover(path: &Path) -> Result<Start> {
+    ensure!(
+        !path
+            .components()
+            .any(|p| p == std::path::Component::ParentDir),
+        "请直接选择工作区或草稿，路径不能包含 .."
+    );
     let path = std::path::absolute(path)?;
     let dir = if path.file_name().is_some_and(|n| n == "manifest.json") && !path.is_dir() {
         path.parent().context("找不到清单的上级目录")?.to_owned()
@@ -117,15 +189,17 @@ pub fn discover(path: &Path) -> Result<Start> {
         return Ok(Start::Package(path, None));
     }
     checked_dir(&dir)?;
-    let is_container = |p: &Path| {
-        p.file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case(".prouse"))
-    };
+    if is_container(&dir) && path != dir {
+        return Ok(Start::Package(path, Some(container_root(&dir)?)));
+    }
     if is_container(&dir)
-        || dir.join(".prouse").symlink_metadata().is_ok()
+        || (path.is_dir() && dir.join(".prouse").symlink_metadata().is_ok())
         || (path.is_dir()
             && !dir.parent().is_some_and(is_container)
-            && !(dir.join("manifest.json").is_file() && dir.join("blobs").is_dir()))
+            // Other projects also use manifest.json. Recognize a moved path draft or
+            // incomplete portable package so the importer can report the real error.
+            && !(dir.join("manifest.json").is_file()
+                 && (dir.join("blobs").is_dir() || read_header(&dir).is_ok())))
     {
         let root = if is_container(&dir) {
             dir.parent().context("找不到项目目录")?
@@ -142,8 +216,7 @@ pub fn discover(path: &Path) -> Result<Start> {
         return Ok(Start::Workspace(found));
     }
     let root = if let Some(parent) = dir.parent().filter(|p| is_container(p)) {
-        checked_dir(parent)?;
-        Some(project(parent.parent().context("缺少工作区")?)?)
+        Some(container_root(parent)?)
     } else {
         None
     };
@@ -172,14 +245,42 @@ pub struct Workspace {
 }
 
 fn allowed(name: &str, dir: bool) -> bool {
+    // Compare dotfile families before suffixes to exclude backups and overrides.
+    // Keep in sync with the workspace producer's path policy in pack.py.
+    let family = name
+        .trim_start_matches('.')
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('~');
+    if name.starts_with('.')
+        && (family.starts_with("env-")
+            || family.starts_with("env_")
+            || matches!(
+                family,
+                "env"
+                    | "envrc"
+                    | "gitconfig"
+                    | "docker"
+                    | "kube"
+                    | "netrc"
+                    | "npmrc"
+                    | "pypirc"
+                    | "git-credentials"
+                    | "aws"
+                    | "gnupg"
+                    | "ssh"
+                    | "git"
+                    | "prouse"
+            ))
+    {
+        return false;
+    }
     if dir {
         !matches!(
             name,
-            ".git"
-                | ".prouse"
-                | ".hg"
+            ".hg"
                 | ".svn"
-                | ".ssh"
                 | "node_modules"
                 | ".build"
                 | "target"
@@ -189,12 +290,21 @@ fn allowed(name: &str, dir: bool) -> bool {
                 | ".cache"
         )
     } else {
-        !matches!(
-            name,
-            ".ds_store" | ".env" | ".netrc" | ".npmrc" | "id_rsa" | "id_ed25519"
-        ) && !name.starts_with(".env.")
-            && !name.ends_with(".pem")
-            && !name.ends_with(".key")
+        // Treat leading dots as part of suffix detection (including ".key").
+        let suffix = name.split_once('.').and_then(|(_, tail)| {
+            tail.rsplit('.').map(|s| s.trim_end_matches('~')).find(|p| {
+                !matches!(
+                    *p,
+                    "" | "bak" | "backup" | "old" | "orig" | "save" | "tmp" | "copy" | "local"
+                )
+            })
+        });
+        name != ".ds_store"
+            && !matches!(
+                family,
+                "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | "id_ed25519_sk" | "id_ecdsa_sk"
+            )
+            && !matches!(suffix, Some("pem" | "key" | "p12" | "pfx"))
     }
 }
 
@@ -276,7 +386,7 @@ impl Scan {
                 FileType::Directory => true,
                 _ => continue, // links, sockets, pipes and devices
             };
-            if !allowed(&name.to_ascii_lowercase(), is_dir) {
+            if !allowed(&name.to_lowercase(), is_dir) {
                 continue;
             }
             if !is_dir {
@@ -372,24 +482,39 @@ impl Workspace {
             self.paths.contains(path) && relative(path),
             "文件不在工作区索引中"
         );
-        let mut parts = path.split('/').peekable();
-        let mut parent = None;
-        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-        while let Some(part) = parts.next() {
-            let current = parent.as_ref().unwrap_or(&self.handle);
-            if parts.peek().is_some() {
-                parent = Some(File::from(openat(
-                    current,
-                    part,
-                    flags | OFlags::DIRECTORY,
-                    Mode::empty(),
-                )?));
-            } else {
-                return read_source(open_regular(current, part)?);
-            }
-        }
-        anyhow::bail!("缺少文件路径")
+        read_relative(&self.handle, path)
     }
+}
+
+/// Explicit snapshot references need no repository scan. They can only
+/// resolve ordinary, visible source paths beneath the chosen project.
+pub(crate) fn path_source(path: &str) -> bool {
+    relative(path)
+        && path.split('/').count() <= 128
+        && path
+            .rsplit('/')
+            .enumerate()
+            .all(|(n, p)| !p.starts_with('.') && allowed(&p.to_lowercase(), n != 0))
+}
+pub(crate) fn read_relative(root: &File, path: &str) -> Result<Vec<u8>> {
+    ensure!(relative(path), "工作区相对路径无效");
+    let mut parts = path.split('/').peekable();
+    let mut parent = None;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    while let Some(part) = parts.next() {
+        let current = parent.as_ref().unwrap_or(root);
+        if parts.peek().is_some() {
+            parent = Some(File::from(openat(
+                current,
+                part,
+                flags | OFlags::DIRECTORY,
+                Mode::empty(),
+            )?));
+        } else {
+            return read_source(open_regular(current, part)?);
+        }
+    }
+    anyhow::bail!("缺少文件路径")
 }
 
 #[cfg(test)]
@@ -499,6 +624,65 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         assert!(Workspace::scan(&root, &stop).is_err());
+    }
+
+    #[test]
+    fn ignores_nested_private_configs_and_backups_without_hiding_ordinary_names() {
+        let t = tempfile::tempdir().unwrap();
+        let r = t.path();
+        let private = [
+            "src/.NPMRC.backup",
+            ".netrc.local",
+            ".pypirc",
+            ".git-credentials",
+            ".aws/config",
+            "src/ID_ED25519.bak",
+            "src/test.PEM.old",
+            ".id_rsa",
+            "src/.id_ed25519.bak",
+            ".env~",
+            ".npmrc~",
+            "id_rsa~",
+            "server.key~",
+            "server.key.",
+            "test.pem.bak.",
+            "cert.P12.old~~",
+            ".key",
+            "sub/.SSH~/config",
+            "src/app.Key",
+            "sub/secret.key~.bak",
+            "server.key.local",
+            "cert.pem.local.old",
+            ".envrc",
+            "sub/.env-local",
+            ".env_DEV",
+            ".kube/config",
+            ".docker/config.json",
+            "id_ed25519_sk.bak",
+            ".env.test",
+        ];
+        let public = [
+            ".github/workflows/demo.yml",
+            ".editorconfig",
+            "src/env.ts",
+            "src/keys.ts",
+            "src/cache.key.ts",
+            ".environment.ts",
+        ];
+        for name in private.iter().chain(public.iter()) {
+            let path = r.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"example").unwrap();
+        }
+        let w = Workspace::scan(r, &AtomicBool::new(false)).unwrap();
+        for name in private {
+            assert!(!w.paths.contains(name) && !path_source(name), "{name}");
+            assert!(w.read(name).is_err());
+        }
+        for name in public {
+            assert_eq!(w.read(name).unwrap(), b"example");
+            assert_eq!(path_source(name), !name.starts_with('.'), "{name}");
+        }
     }
 
     #[test]

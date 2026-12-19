@@ -907,10 +907,10 @@ def guide(context, goals, owners, lexicon, docs):
     )
 
 
-def run(stage, destination, respond=None, *, supplied_answer=False):
+def run(stage, destination, respond=None, *, supplied_answer=False, prepared=None):
     """Time through validation and publication. Pause without writing if uncertain."""
     start = perf_counter()
-    spec, data = pack.read_stage(stage)
+    spec, data = pack.read_stage(stage) if prepared is None else prepared
     if spec.get("decision") is None:
         spec["decision"] = {}
     require(isinstance(spec["decision"], dict), "Expected a decision object")
@@ -1005,6 +1005,8 @@ def main():
                 snapshotId=manifest["snapshotId"],
                 files=len(manifest["files"]),
                 groups=len(manifest["plan"]["modules"]),
+                pendingGroups=pack.pending_count(manifest),
+                transport="portable" if (args.output / "blobs").is_dir() else "workspace",
                 manifest=str(args.output / "manifest.json"),
                 stagesMs=result["stagesMs"],
             ),

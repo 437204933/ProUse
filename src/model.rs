@@ -1,5 +1,5 @@
-//! Schema 1. All display data is plain text. No path from the change inventory
-//! is ever joined to a filesystem root. Only lowercase content hashes are.
+//! Normalized schema shared by all readers. Inventory paths are display
+//! data here. Only the local draft importer resolves verified source paths.
 use crate::compare::{Comparison, decode};
 use crate::scope::Scope;
 use anyhow::{Context, Result, bail, ensure};
@@ -617,6 +617,7 @@ pub fn checked_dir(path: &Path) -> Result<()> {
     );
     Ok(())
 }
+pub(crate) const MAX_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_SOURCE: u64 = 8 * 1024 * 1024;
 
 pub(crate) fn open_dir(path: &Path) -> Result<File> {

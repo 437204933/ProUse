@@ -1,7 +1,11 @@
-//! Read a single package. Never walk the source workspace. The private copy
+//! Read a single package or its exact referenced paths. The private copy
 //! owns all mutable state and uses atomic replacement on the same filesystem.
-use crate::{model::*, session::Session};
-use anyhow::{Context, Result, bail, ensure};
+use crate::{
+    local::{LocalDraft, Sources},
+    model::*,
+    session::Session,
+};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
@@ -76,7 +80,7 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 fn metadata_limit(path: &Path) -> u64 {
     match path.file_name().and_then(|name| name.to_str()) {
-        Some("manifest.json" | "recent.json") => 32 * 1024 * 1024,
+        Some("manifest.json" | "recent.json") => MAX_MANIFEST_BYTES as u64,
         Some("session.json" | "draft.json") => 256 * 1024 * 1024,
         _ => 256, // Ownership or migration marker.
     }
@@ -103,7 +107,10 @@ fn read_marker(path: impl AsRef<Path>) -> Result<String> {
 }
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     // Do not include serde's offending input snippet in diagnostics.
-    serde_json::from_slice(&read_metadata(path)?).map_err(|e| {
+    parse(&read_metadata(path)?)
+}
+fn parse<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    serde_json::from_slice(bytes).map_err(|e| {
         anyhow::anyhow!(
             "清单或本机状态格式不正确，第 {} 行第 {} 列。检查必填字段及版本",
             e.line(),
@@ -152,6 +159,20 @@ impl Book {
         m.plan = self.session.draft.clone();
         atomic(&path, &serde_json::to_vec_pretty(&m)?)?;
         Ok(path)
+    }
+}
+fn read_input(path: &Path, source: &Path) -> Result<(Manifest, Option<Sources>)> {
+    #[derive(Deserialize)]
+    struct Format {
+        #[serde(rename = "schemaVersion")]
+        version: u32,
+    }
+    let bytes = read_metadata(path)?;
+    if parse::<Format>(&bytes)?.version == 2 {
+        let (manifest, index) = parse::<LocalDraft>(&bytes)?.expand(source)?;
+        Ok((manifest, Some(index)))
+    } else {
+        Ok((parse(&bytes)?, None))
     }
 }
 struct Stage(PathBuf);
@@ -437,7 +458,8 @@ impl Store {
                 .with_context(|| format!("无法导入旧快照 {}，旧版记录已保留", &id[2..10]))?;
         }
         checked_dir(source)?;
-        let mut m: Manifest = read_json(&manifest_path).context("无法读取 manifest.json")?;
+        let (mut m, mut indexed) =
+            read_input(&manifest_path, source).context("无法读取 manifest.json")?;
         m.check()?;
         if let Some(id) = recent_id {
             ensure!(m.snapshot_id == id, "本机快照与目录不符");
@@ -466,14 +488,6 @@ impl Store {
         }
         let mut details = BTreeMap::new();
         let mut staging = None;
-        if !local {
-            private_dir(&self.root)?;
-            private_dir(&self.snapshots())?;
-            let path = self.snapshots().join(stamp());
-            fs::DirBuilder::new().mode(0o700).create(&path)?;
-            staging = Some(Stage(path.clone()));
-            private_dir(&path.join("blobs"))?;
-        }
         for f in &m.files {
             for (s, h) in f.refs().into_iter().enumerate() {
                 let Some(h) = h else {
@@ -482,13 +496,34 @@ impl Store {
                 if details.contains_key(h) {
                     continue;
                 }
-                let bytes = read_blob(source, h).with_context(|| {
+                // Reuse a previously pinned snapshot even after a checkout or an edit.
+                // The same SHA-256 and file IDs must match in both forms.
+                if indexed.is_some()
+                    && existing
+                    && let Ok(saved) = read_blob(&folder, h)
+                {
+                    details.insert(h.to_owned(), Metadata::from_bytes(&saved));
+                    continue;
+                }
+                let bytes = match &mut indexed {
+                    Some(index) => index.load(h),
+                    None => read_blob(source, h),
+                }
+                .with_context(|| {
                     format!(
                         "{} · {}侧数据异常",
                         f.path(),
                         if s == 0 { "旧" } else { "新" }
                     )
                 })?;
+                if !local && staging.is_none() {
+                    private_dir(&self.root)?;
+                    private_dir(&self.snapshots())?;
+                    let path = self.snapshots().join(stamp());
+                    fs::DirBuilder::new().mode(0o700).create(&path)?;
+                    staging = Some(Stage(path.clone()));
+                    private_dir(&path.join("blobs"))?;
+                }
                 if let Some(tmp) = &staging {
                     create(&tmp.0.join("blobs").join(h), &bytes, false)?;
                 }
@@ -510,9 +545,14 @@ impl Store {
             None
         };
         let snap = Snapshot::new(m, folder.clone(), details)?;
+        let mut previous_state = None;
         let mut session = if existing {
-            let mut saved: Session = read_json(&folder.join("session.json"))
+            let bytes = read_metadata(&folder.join("session.json"))
                 .context("无法恢复本机进度，原数据已保留")?;
+            let mut saved: Session = parse(&bytes).context("无法恢复本机进度，原数据已保留")?;
+            if !local {
+                previous_state = Some(digest(&bytes));
+            }
             saved.validate(&snap)?;
             saved
         } else {
@@ -531,15 +571,17 @@ impl Store {
             if existing {
                 checked_dir(&folder.join("blobs"))?;
                 for hash in snap.details.keys() {
+                    if indexed.is_some() && !present(&tmp.0.join("blobs").join(hash))? {
+                        continue;
+                    }
                     if read_blob(&folder, hash).is_err() {
                         let path = folder.join("blobs").join(hash);
-                        if path.is_dir() {
-                            bail!("本机内容位置异常，未覆盖目录");
+                        if present(&path)? {
+                            checked_file(&path).context("本机内容位置异常，已停止修复")?;
                         }
                         fs::rename(tmp.0.join("blobs").join(hash), path)?;
                     }
                 }
-                atomic(&folder.join("session.json"), &serde_json::to_vec(&session)?)?;
             } else {
                 create(
                     &tmp.0.join(".owned"),
@@ -557,6 +599,13 @@ impl Store {
                     true,
                 )?;
                 fs::rename(&tmp.0, &folder).context("建立本机快照失败，请重试")?;
+            }
+        }
+        // Even a fully cached incoming draft can carry a revision to review.
+        if let Some(before) = previous_state {
+            let bytes = serde_json::to_vec(&session)?;
+            if digest(&bytes) != before {
+                atomic(&folder.join("session.json"), &bytes)?;
             }
         }
         self.remember(&snap.manifest)?;

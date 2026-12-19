@@ -378,10 +378,13 @@ impl Reader {
                             v.browse.catalog = std::sync::Arc::new(Catalog::new(v.snap()));
                             v.scan_workspace(workspace,cx);
                             v.persist(cx);
-                            v.recent = v.store.recent().unwrap_or_default();
                             v.chosen.clear();
                             v.merge_groups.clear();
                             v.message.clear();
+                            match v.store.recent() {
+                                Ok(r) => v.recent = r,
+                                Err(e) => v.message = format!("最近阅读未能刷新 · {e:#}"),
+                            }
                             v.clear_filter(window, cx);
                             v.focus.focus(window);
                             Self::appearance(v.session().dark, window, cx);
@@ -389,7 +392,7 @@ impl Reader {
                         }
                         Err(err) => {
                             v.failure =
-                                format!("{err:#}。请在「打开工作区或草案」中选择整个阅读包目录，确保含有清单和 blobs。若仍失败请重新获取完整阅读包。");
+                                format!("{err:#}。请打开草稿所在的项目或完整阅读包。若工作区文件已变化，请从「最近阅读」恢复已保存的版本，或重新生成草稿。");
                             v.retry = path;
                         }
                     }

@@ -58,8 +58,8 @@ with tempfile.TemporaryDirectory(prefix="bundle-", dir=base) as tmp:
         CFBundleDisplayName=name,
         CFBundleName=name,
         CFBundlePackageType="APPL",
-        CFBundleVersion="4",
-        CFBundleShortVersionString="0.4.0",
+        CFBundleVersion="5",
+        CFBundleShortVersionString="0.5.0",
         CFBundleInfoDictionaryVersion="6.0",
         LSMinimumSystemVersion="13.0",
         NSHighResolutionCapable=True,
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory(prefix="bundle-", dir=base) as tmp:
             if entry.is_file():
                 digest.update(entry.relative_to(demo).as_posix().encode() + b"\0")
                 digest.update(hashlib.sha256(entry.read_bytes()).digest())
-        if digest.hexdigest() != "940f3023fb4d9a08f0b51b8daf292fb14c40ea78d77a6a03984aa526798e724e":
+        if digest.hexdigest() != "a48cf2936adab1a307b2390cbf379c633edf1ebbae6f3fa9376b064139b3ea61":
             raise ValueError("Built-in workspace fingerprint changed")
         info.update(
             CFBundleDocumentTypes=[

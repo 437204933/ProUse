@@ -21,7 +21,9 @@ guard !bundled || (!desktop && !scopeFixture) else {
     print("Choose the bundled demo or the external fixture, not both.")
     exit(2)
 }
-let fixture = bundled ? example.appendingPathComponent(".prouse/search") : root.appendingPathComponent(scopeFixture ? ".build/packages/scope" : "examples/packages/demo")
+// Verify the v2 demo both in-place and through the CLI from a copied project.
+let pathDraft = bundled || cli
+let fixture = pathDraft ? example.appendingPathComponent(".prouse/search") : root.appendingPathComponent(scopeFixture ? ".build/packages/scope" : "examples/packages/demo")
 let fixtureInput=fixture.appendingPathComponent("manifest.json")
 let input = (desktop || bundled) ? fixtureInput : privateHome.appendingPathComponent(workspace ? "Offline project/.prouse/search/manifest.json" : "offline example/manifest.json")
 let config = NSWorkspace.OpenConfiguration()
@@ -32,6 +34,11 @@ config.addsToRecentItems = false
 config.environment = ["HOME":privateHome.path]
 let source = try JSONSerialization.jsonObject(with: Data(contentsOf:fixture.appendingPathComponent("manifest.json"))) as! [String:Any]
 let id = source["snapshotId"] as! String
+if pathDraft {
+    guard source["schemaVersion"] as? Int == 2,
+          !fm.fileExists(atPath:fixture.appendingPathComponent("blobs").path),
+          fm.fileExists(atPath:fixture.appendingPathComponent("basis.bin").path) else { exit(2) }
+}
 let legacy = CommandLine.arguments.contains("--legacy")
 let library = privateHome.appendingPathComponent("Library/Application Support")
 let store = library.appendingPathComponent("ProUse")
@@ -48,7 +55,8 @@ func spin(_ duration:Double, _ test:()->Bool) -> Bool {
     return test()
 }
 let oldSession = previous.appendingPathComponent("Snapshots/\(id)/session.json")
-let readID = (source["files"] as! [[String:Any]])[0]["id"] as! String
+let readID = (source["files"] as! [[String:Any]])[0]["id"] as? String ?? ""
+guard !legacy || !readID.isEmpty else { exit(2) }
 
 func test(prepareLegacy: Bool = false) throws -> Int32 {
     guard NSRunningApplication.runningApplications(withBundleIdentifier:bundleID).isEmpty else {
@@ -59,11 +67,15 @@ func test(prepareLegacy: Bool = false) throws -> Int32 {
     if !upgrading {
         try fm.createDirectory(at:privateHome,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         if input.path.hasPrefix(privateHome.path+"/") {
-            if workspace {
-                try fm.createDirectory(at:project.appendingPathComponent(".prouse"),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            if cli {
+                try fm.copyItem(at:example, to:project)
                 try fm.createDirectory(at:project.appendingPathComponent("src/nested"), withIntermediateDirectories:true)
+            } else {
+                if workspace {
+                    try fm.createDirectory(at:project.appendingPathComponent(".prouse"),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+                }
+                try fm.copyItem(at:fixture,to:input.deletingLastPathComponent())
             }
-            try fm.copyItem(at:fixture,to:input.deletingLastPathComponent())
         }
     }
     let prior = upgrading ? try Data(contentsOf: oldSession) : nil
@@ -146,12 +158,14 @@ func test(prepareLegacy: Bool = false) throws -> Int32 {
     let files=local["files"] as? [[String:Any]]
     let mode=(s["mode"] as? String)?.lowercased()
     guard s["snapshotId"] as? String == id,
-          modules?.count == (bundled ? 4 : scopeFixture ? 3 : 2), files?.count == (bundled ? 11 : scopeFixture ? 7 : 3), mode=="draft",
+          local["schemaVersion"] as? Int == 1, local["snapshotId"] as? String == id,
+          modules?.count == (pathDraft ? 4 : scopeFixture ? 3 : 2), files?.count == (pathDraft ? 11 : scopeFixture ? 7 : 3), mode=="draft",
           (s["confirmed"] == nil || s["confirmed"] is NSNull), s["readFileIds"] as? [String] == (upgrading ? [readID] : []) else {
         print("Unexpected state after import",String(describing:mode))
         return 1
     }
-    if bundled {
+    if pathDraft {
+        print("Workspace v2 restored as the same v1 snapshot.")
         guard s["featuresOnly"] as? Bool == true,
               (modules?.first?["feature"] as? [String:Any])?["title"] as? String == "搜索与结果浏览",
               fm.fileExists(atPath: project.appendingPathComponent("src/shared/format.ts").path) else {
