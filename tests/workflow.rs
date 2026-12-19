@@ -50,6 +50,23 @@ fn write(p: &Path, m: &Manifest) {
     fs::write(p.join("manifest.json"), serde_json::to_vec(m).unwrap()).unwrap();
 }
 #[test]
+fn module_checkboxes_only_check_nonempty_complete_sets() {
+    assert_eq!(Mark::of(&[], &Ids::default()), Mark::None);
+    for (read, total, mark, symbol) in [
+        (0, 0, Mark::None, ""),
+        (0, 1, Mark::None, ""),
+        (1, 2, Mark::None, ""),
+        (99, 100, Mark::None, ""),
+        (1, 1, Mark::All, "✓"),
+        (2, 2, Mark::All, "✓"),
+    ] {
+        let value = Mark::of_counts(read, total);
+        assert_eq!(value, mark, "{read}/{total}");
+        assert_eq!(value.symbol(), symbol);
+    }
+}
+
+#[test]
 fn a02_a05_a08_a09_entire_sequence() {
     let (_t, store, mut book) = setup();
     let timer = id(&book, "timer.ts");
@@ -87,18 +104,26 @@ fn a02_a05_a08_a09_entire_sequence() {
     assert_eq!(s.position(&timer), Some(7));
     s.toggle(single);
     assert_eq!(stats(s), [1, 1, 1]);
-    assert_eq!(Mark::of(&a, &s.read_file_ids), Mark::Some);
+    let marks = |s: &Session| [&a, &b].map(|ids| Mark::of(ids, &s.read_file_ids));
+    assert_eq!(marks(s), [Mark::None, Mark::None]);
+    assert_eq!(Mark::of(single, &s.read_file_ids), Mark::All);
     let effect = s.effect(&a);
+    assert!(effect.new_value);
     assert_eq!(effect.ids.len(), 1);
+    assert!(!effect.ids.contains(&timer));
     s.toggle(&a);
     assert_eq!(stats(s), [2, 1, 2]);
+    assert_eq!(marks(s), [Mark::All, Mark::None]);
     s.toggle(&b);
     assert_eq!(stats(s), [2, 2, 3]);
+    assert_eq!(marks(s), [Mark::All, Mark::All]);
     let delta = s.toggle(&a);
     assert_eq!(delta.affected.len(), 2);
     assert_eq!(stats(s), [0, 1, 1]);
+    assert_eq!(marks(s), [Mark::None, Mark::None]);
     s.undo();
     assert_eq!(stats(s), [2, 2, 3]);
+    assert_eq!(marks(s), [Mark::All, Mark::All]);
     s.flat();
     assert_eq!(book.snapshot.sorted.len(), 3);
     assert_eq!(s.position(&timer), None);
@@ -112,6 +137,7 @@ fn a02_a05_a08_a09_entire_sequence() {
     drop(book);
     let b = store.open(&local).unwrap();
     assert_eq!(stats(&b.session), [1, 1, 2]);
+    assert_eq!(marks(&b.session), [Mark::None, Mark::None]);
     assert_eq!(b.session.position(&timer), Some(48));
     assert!(b.session.collapsed.contains("m-input"));
     assert_eq!(b.session.selected, "m-retry");
@@ -626,6 +652,10 @@ fn scope_is_reversible_and_keeps_validation_global() {
     let files = s.mark_targets(snap, "m-input");
     assert_eq!(files.len(), 2);
     s.toggle(&files);
+    assert_eq!(Mark::of(&files, &s.read_file_ids), Mark::All);
+    let other = s.mark_targets(snap, "m-retry");
+    assert_eq!(s.scope(snap).progress(&other, &s.read_file_ids), (1, 2));
+    assert_eq!(Mark::of(&other, &s.read_file_ids), Mark::None);
     assert_eq!(
         s.scope(snap).progress(&snap.sorted, &s.read_file_ids),
         (2, 3)

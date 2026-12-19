@@ -26,7 +26,6 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
     None,
-    Some,
     All,
 }
 impl Mark {
@@ -34,19 +33,17 @@ impl Mark {
         let n = ids.iter().filter(|id| read.contains(*id)).count();
         Self::of_counts(n, ids.len())
     }
+    /// The checkbox represents completion only. Partial progress stays in the file count.
     pub fn of_counts(n: usize, total: usize) -> Self {
-        if n == 0 {
-            Self::None
-        } else if n == total {
+        if total > 0 && n == total {
             Self::All
         } else {
-            Self::Some
+            Self::None
         }
     }
     pub fn symbol(self) -> &'static str {
         match self {
             Self::None => "",
-            Self::Some => "−",
             Self::All => "✓",
         }
     }

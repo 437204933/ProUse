@@ -32,6 +32,11 @@ struct Pixels {
         rgba = bytes
     }
 
+    func rgb(_ x: Int, _ y: Int) -> [UInt8] {
+        let i = 4 * (y * scale * width + x * scale)
+        return Array(rgba[i..<(i+3)])
+    }
+
     // Dark fixture. Ignore the background and thin separators.
     func ink(_ x: Range<Int>, _ y: Range<Int>) -> Set<Int> {
         precondition(x.lowerBound >= 0 && x.upperBound * scale <= width)
@@ -51,6 +56,35 @@ struct Pixels {
 
 for (name, width, left, right) in [("standard", 1366, 213, 1078), ("compact", 920, 170, 693)] {
     let root = URL(fileURLWithPath: ".build/frames/\(name)", isDirectory: true)
+    // The demo has two features with two files each. Read their shared timer
+    // on the right, then finish just the first feature via its batch action.
+    let empty = Pixels(root, "marks-empty", points: width)
+    let shared = Pixels(root, "marks-shared", points: width)
+    let first = Pixels(root, "marks-first-complete", points: width)
+    func checkInk(_ shot: Pixels, _ y: Int) -> Int {
+        shot.ink(24..<33, (y-3)..<(y+3)).count
+    }
+    func expectEmpty(_ shot: Pixels, _ y: Int) {
+        let center = (y-3)..<(y+3)
+        precondition(!shot.ink(21..<24, center).isEmpty && !shot.ink(33..<36, center).isEmpty,
+                     "\(name) missing checkbox outline at \(y)")
+        precondition(checkInk(shot, y) == 0 && shot.rgb(28, y) == shot.rgb(19, y),
+                     "\(name) unfinished feature has a mark or fill at \(y)")
+    }
+    for y in [187, 249] {
+        expectEmpty(empty, y)
+        expectEmpty(shared, y)
+    }
+    let file = (width-26)..<(width-16)
+    precondition(empty.ink(file, 104..<110).isEmpty && shared.ink(file, 104..<110).count >= 4,
+                 "\(name) shared file should be checked")
+    // The batch confirmation banner moves both rows down 38 points.
+    let fill = first.rgb(24, 187+38-3)
+    precondition(checkInk(first, 187+38) >= 4 && fill[1] > fill[0] && fill[1] > fill[2],
+                 "\(name) completed feature needs a checkmark on green")
+    expectEmpty(first, 249+38)
+    print("\(name) shared file checked, both boxes clear, then only the completed feature checked")
+
     let focus = Pixels(root, "checkpoint", points: width)
     let search = Pixels(root, "workspace-search", points: width)
     let area = (left + 4)..<(right - 4)

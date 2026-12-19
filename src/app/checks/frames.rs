@@ -544,12 +544,17 @@ impl Ui {
         self.until(|v| matches!(v.pane, Pane::Code(_))).await;
         assert_eq!(self.code(|v| v.top()), end);
         self.progress([0, 0, 0]);
+        self.capture("marks-empty");
         self.tap(("leaf-read", 0usize));
         self.progress([1, 1, 1]);
+        self.capture("marks-shared");
         for (i, expected) in [(0, [2, 1, 2]), (1, [2, 2, 3]), (0, [0, 1, 1])] {
             self.tap(("mark-group", i as usize));
             self.tap("proceed");
             self.progress(expected);
+            if expected == [2, 1, 2] {
+                self.capture("marks-first-complete");
+            }
             self.read(|v, _| assert_eq!(v.selection.file.as_ref(), Some(&timer)));
         }
         self.key("cmd-z");

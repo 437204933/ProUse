@@ -153,7 +153,6 @@ impl Reader {
         let p = self.p;
         let fill = match state {
             Mark::None => transparent_black(),
-            Mark::Some => p.action,
             Mark::All => color(0x0e7c5c),
         };
         row()
