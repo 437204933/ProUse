@@ -516,7 +516,7 @@ def make(trial, base, aim, note=""):
             sections.append("新增本地校验、发布与构建\n" + content)
         elif file == "SKILL.md":
             sections.append(
-                "新增薄技能工作流\n" + content[content.index("## Workflow") : content.index("## Commands")]
+                "新增薄技能工作流\n" + content[content.index("## Instructions" if "## Instructions" in content else "## Workflow") : content.index("## Commands")]
             )
     if base:
         sections.append("本次宿主使用说明\n" + (fresh / "SKILL.md").read_text())

@@ -52,6 +52,7 @@ def sample(root, name, rep, answer, expected, *, trace=False):
     env = dict(PATH=os.environ["PATH"], LC_ALL="en_US.UTF-8", PYTHONHASHSEED="0", PYTHONDONTWRITEBYTECODE="1")
     opened = []
     reads_per_process = []
+    within_process = 0
     syntax = []
     if trace:
         args[3:3] = ["-c", TRACE]
@@ -72,6 +73,7 @@ def sample(root, name, rep, answer, expected, *, trace=False):
             called = json.loads(rows[0])
             syntax.extend(n for n in called if n.startswith("skill/scripts/syntax/"))
             called = [n for n in called if not n.startswith("skill/scripts/syntax/")]
+            within_process += len(called) - len(set(called))
             reads_per_process.append(len(called))
             opened.extend(called)
         if result.returncode == 0:
@@ -90,6 +92,8 @@ def sample(root, name, rep, answer, expected, *, trace=False):
                         ),
                         verificationReads=sum(p.startswith((".reader-", "preview-")) for p in opened),
                         rereads=len(opened) - len(set(opened)),
+                        withinProcess=within_process,
+                        acrossProcesses=len(opened) - len(set(opened)) - within_process,
                         calls=reads_per_process,
                         syntaxReads=len(syntax),
                         syntaxRereads=len(syntax) - len(set(syntax)),
@@ -155,6 +159,8 @@ def study(trial, baseline):
                     p: item[p]
                     for p in (
                         "calls",
+                        "withinProcess",
+                        "acrossProcesses",
                         "stageReads",
                         "answerReads",
                         "verificationReads",

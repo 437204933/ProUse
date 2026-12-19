@@ -460,6 +460,7 @@ def prepare(spec, data):
         )
     ids = set()
     labels = set()
+    outcomes = {}
     for g in goals:
         pack.unique_id(g, ids)
         require(
@@ -475,8 +476,10 @@ def prepare(spec, data):
         )
         for field in ("title", "when", "result", "excludes", "risk"):
             require(isinstance(g[field], str) and g[field].strip(), "Missing behavior evidence")
-        require(g["title"].strip().casefold() not in labels, "Distinguish the named behaviors")
-        labels.add(g["title"].strip().casefold())
+        pack.feature(g, outcomes)
+        label = pack.display_name(g["title"])
+        require(label not in labels, "Distinguish the named behaviors")
+        labels.add(label)
     if spec.get("decision", {}).get("mode") == "flat":
         validate_decision(spec["decision"], {f["key"] for f in spec["files"]}, ids)
         return {}
@@ -699,9 +702,16 @@ def boundaries(ctx, choice, docs, lexicon, owners):
                     q["prompt"] += " 合并模式适用于全部目标。若只合并其中一部分，请由宿主按指定边界另做方案。"
                 return goals, owners, lexicon, [q]
     if mode == "combine" or (not mode and claims == {"combine"} and not placed):
+        titles = [g["title"] for g in goals]
+        label = "与".join(titles)
+        outcome = goals[0].get("feature")
+        same_feature = outcome and all(g.get("feature") == outcome for g in goals)
+        # The scope retains every criterion verbatim, even on a compact label.
+        if len(label) > 64:
+            label = outcome["title"] if same_feature else f"{titles[0][:36].rstrip()}等 {len(goals)} 项"
         combined = dict(
             id="combined",
-            title="与".join(g["title"] for g in goals),
+            title=label,
             when="或".join(g["when"] for g in goals),
             result="；".join(g["result"] for g in goals),
             excludes="上述验收行为以外的流程",
@@ -713,6 +723,8 @@ def boundaries(ctx, choice, docs, lexicon, owners):
             rule="、".join(dict.fromkeys(g["rule"] for g in goals if g.get("rule"))),
             sourceIds=list(dict.fromkeys(s for g in goals for s in g.get("sourceIds", []))),
         )
+        if same_feature:
+            combined["feature"] = outcome
         return (
             [combined],
             {k: {"combined"} for k in docs},
@@ -772,6 +784,17 @@ def locate(doc, terms):
     return {}
 
 
+AUXILIARY = re.compile(
+    r"(?:^|/)(?:__tests__|tests?|specs?|docs?)/|(?:^|[./_-])(?:spec|test|snap)\.|\.(?:mdx?|rst|txt|snap)$",
+    re.I,
+)
+
+
+SUPPORT = re.compile(
+    r"(?:^|/)(?:analytics|telemetry|metrics)/|\.(?:css|less|scss|sass|styl)$", re.I
+)
+
+
 def guide(context, goals, owners, lexicon, docs):
     groups = []
     for g in goals:
@@ -793,20 +816,42 @@ def guide(context, goals, owners, lexicon, docs):
             focus=[],
             sharedReasons={},
         )
+        if "feature" in g:
+            group["feature"] = g["feature"]
         indexes = {k: locate(docs[k], terms) for k in keys if docs[k].topics}
-        shared_count = sum(1 for k, location in indexes.items() if len(owners[k]) > 1 and location)
-        # The implementation keeps its original question and project rule.
-        order = sorted(
-            keys, key=lambda k: (k not in indexes, len(owners[k]) > 1, score(docs[k], terms)), reverse=True
-        )
-        limit = max(1, min(3, 5 - shared_count))
+
+        def priority(k):
+            doc = docs[k]
+            changed = set().union(*(row[2] for row in doc.changed)) & terms
+            content = doc.signals & terms
+            path = doc.path_terms & terms
+            # A path-only hint must never displace an actual changed line.
+            # Prefer a dedicated implementation within each evidence tier.
+            tier = 3 if changed else 2 if content else 1 if path else 0
+            hits = 4 * len(changed) + 2 * len(content) + len(path)
+            return (tier, k not in indexes, not AUXILIARY.search(doc.path),
+                    not SUPPORT.search(doc.path), len(owners[k]) == 1, hits, bool(doc.defined & terms))
+
+        # Equal evidence should not reshuffle when a file list is reversed.
+        order = sorted(sorted(keys, key=lambda k: (docs[k].path, k)), key=priority, reverse=True)
+        # A named outcome can cover a broader behavior. Leave room for more anchors.
+        # Determine the quota before sorting can put a shared file at either
+        # end. Retain at least one ordinary anchor even with many shared files.
+        shared_anchors = {k: (indexes[k] if k in indexes else locate(docs[k], terms))
+                          for k in keys if len(owners[k]) > 1}
+        located = sum(bool(point) for point in shared_anchors.values())
+        limit = 6 if "feature" in g else max(1, min(3, 5 - located))
+        ordinary = 0
         for key in order:
             doc = docs[key]
             shared = len(owners[key]) > 1
-            if len(group["focus"]) >= limit and not shared:
+            if not shared and ordinary >= limit:
                 continue
             index = key in indexes
-            loc = indexes[key] if index else locate(doc, terms)
+            if shared:
+                loc = shared_anchors[key]
+            else:
+                loc = indexes[key] if index else locate(doc, terms)
             if shared:
                 where = (
                     ("新" if loc.get("side") == "after" else "旧") + "侧第 " + str(loc.get("line")) + " 行"
@@ -829,6 +874,8 @@ def guide(context, goals, owners, lexicon, docs):
                 if shared:
                     group["pending"] = True
                 continue
+            if not shared:
+                ordinary += 1
             if index:
                 ask = f"看 {doc.path}，索引中「{g['title']}」的条目与「{g['result']}」对应的实现是否一致？"
             elif shared or not group["focus"]:

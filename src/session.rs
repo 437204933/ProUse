@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 pub const FLAT: &str = "@all";
+const DEFAULT_SIDEBAR: u16 = 210;
+fn default_explorer() -> u16 {
+    286
+}
+fn default_split() -> u16 {
+    500
+}
+
 fn default_features_only() -> bool {
     true
 }
@@ -89,6 +97,17 @@ pub struct Session {
     pub known: Ids,
     pub serial: u64,
     pub sidebar: u16,
+    #[serde(default)]
+    pub sidebar_sized: bool,
+    #[serde(default)]
+    pub explorer_sized: bool,
+    #[serde(default = "default_explorer")]
+    pub explorer: u16,
+    #[serde(default = "default_split")]
+    pub split: u16,
+    // Local selection only. Never imported from a package or its plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<std::path::PathBuf>,
     pub hidden: bool,
     pub font: u8,
     pub dark: Option<bool>,
@@ -133,7 +152,12 @@ impl Session {
             redo: vec![],
             read_undo: vec![],
             serial,
-            sidebar: 276,
+            sidebar: DEFAULT_SIDEBAR,
+            sidebar_sized: false,
+            explorer_sized: false,
+            explorer: default_explorer(),
+            split: default_split(),
+            workspace: None,
             hidden: false,
             font: 13,
             dark: None,
@@ -198,6 +222,15 @@ impl Session {
         self.scope(snap).files(files).into_owned()
     }
 
+    pub fn reset_sidebar(&mut self, right: bool) {
+        if right {
+            self.explorer = default_explorer();
+            self.explorer_sized = false;
+        } else {
+            self.sidebar = DEFAULT_SIDEBAR;
+            self.sidebar_sized = false;
+        }
+    }
     pub fn can_undo_in(&self, scope: &Scope) -> bool {
         if !scope.active() {
             return self.can_undo();
@@ -219,18 +252,33 @@ impl Session {
             "进度含未知文件 ID"
         );
         self.draft.validate_refs(s)?;
+        // Reject invalid entries before a later undo can reintroduce them.
+        for p in self
+            .undo
+            .iter_mut()
+            .chain(&mut self.redo)
+            .chain(&mut self.backup)
+        {
+            p.validate_refs(s)?;
+        }
+        self.read_undo
+            .retain(|d| d.ids.iter().all(|id| s.file(id).is_some()));
         if let Some(p) = &mut self.confirmed {
             p.validate_refs(s)?;
-            ensure!(p.errors(s).is_empty(), "已确认方案不完整");
+            ensure!(p.readable(s), "已确认方案不完整");
         }
         if let Some(p) = &mut self.candidate {
             p.validate_refs(s)?;
         }
         ensure!(
-            self.mode != Mode::Modules || self.confirmed.is_some(),
+            (self.mode != Mode::Modules && self.resume != Some(Mode::Modules))
+                || self.confirmed.is_some(),
             "找不到已确认版本"
         );
         ensure!((10..=24).contains(&self.font), "无效字号");
+        self.sidebar = self.sidebar.clamp(158, 400);
+        self.explorer = self.explorer.clamp(198, 520);
+        self.split = self.split.clamp(150, 850);
         self.align_scope(s);
         Ok(())
     }
@@ -271,6 +319,11 @@ impl Session {
     }
     pub fn select_valid(&mut self) {
         self.hidden_module = None;
+        // Empty selection is also the explicit unassigned-files pane.
+        // align_scope has the snapshot needed to check if anything remains.
+        if self.mode == Mode::Draft && self.selected.is_empty() {
+            return;
+        }
         if self.current().is_none() {
             self.selected = self
                 .plan()
@@ -286,6 +339,14 @@ impl Session {
         })
     }
     pub fn receive(&mut self, plan: Plan) {
+        let stale = plan.revision <= self.draft.revision
+            || plan.parent_revision != Some(self.draft.revision);
+        if let Some(current) = &self.candidate
+            && !self.candidate_is_stale()
+            && (stale || plan.revision <= current.revision)
+        {
+            return;
+        }
         if self.known.insert(fingerprint(&plan))
             && plan != self.draft
             && self.confirmed.as_ref() != Some(&plan)
@@ -391,6 +452,12 @@ impl Session {
         Ok(())
     }
     pub fn flat(&mut self) {
+        // Keep the edited draft and last confirmation separately. A later
+        // adjustment must return to this view, never a stale editor backup.
+        self.resume = None;
+        self.backup = None;
+        self.undo.clear();
+        self.redo.clear();
         self.hidden_module = None;
         self.mode = Mode::Flat;
     }
@@ -470,13 +537,66 @@ pub enum Transfer {
     Remove,
 }
 impl Plan {
+    // When moving a file, keep checks anchored on that file and retain
+    // secondary links only to files present in the new scope.
+    fn move_guidance(from: &Module, to: &mut Module, moved: &Ids) {
+        for check in from.focus.iter().filter(|q| moved.contains(&q.file_id)) {
+            let mut item = check.clone();
+            item.related_file_ids.retain(|id| to.contains(id));
+            if let Some(other) = to.focus.iter_mut().find(|q| {
+                q.file_id == item.file_id
+                    && q.target() == item.target()
+                    && q.question == item.question
+                    && q.rationale == item.rationale
+                    && q.symbol == item.symbol
+            }) {
+                for linked in item.related_file_ids {
+                    if !other.related_file_ids.contains(&linked) {
+                        other.related_file_ids.push(linked);
+                    }
+                }
+                continue;
+            }
+            let mut i = to.focus.len();
+            while to.focus.iter().any(|q| q.id == item.id) {
+                i += 1;
+                item.id = format!("q-{i}");
+            }
+            to.focus.push(item);
+        }
+        for id in moved {
+            if let Some(why) = from.shared_reasons.get(id) {
+                to.shared_reasons
+                    .entry(id.clone())
+                    .and_modify(|s| {
+                        for part in why.split(" / ").filter(|part| !part.trim().is_empty()) {
+                            if !s.split(" / ").any(|old| old == part) {
+                                if !s.is_empty() {
+                                    s.push_str(" / ");
+                                }
+                                s.push_str(part);
+                            }
+                        }
+                    })
+                    .or_insert(why.clone());
+            }
+        }
+    }
     pub fn transfer(&mut self, from: &str, to: &str, files: &Ids, kind: Transfer) -> Result<()> {
         ensure!(!files.is_empty(), "请先选择文件");
         if kind != Transfer::Remove {
             ensure!(from != to, "请选择不同的目标模块");
+            let source = if kind == Transfer::Move && !from.is_empty() {
+                self.group(from).cloned()
+            } else {
+                None
+            };
             let target = self.group_mut(to).context("找不到目标模块")?;
             for f in files {
                 target.add(f);
+            }
+            if let Some(src) = source {
+                Self::move_guidance(&src, target, files);
             }
         }
         if !from.is_empty() && kind != Transfer::Share {
@@ -507,6 +627,7 @@ impl Plan {
             .cloned()
             .collect();
         fresh.source_ids = src.source_ids.clone();
+        Self::move_guidance(src, &mut fresh, &files.difference(keep).cloned().collect());
         fresh.pending = true;
         for f in files.difference(keep) {
             src.remove(f);
@@ -539,7 +660,6 @@ impl Plan {
             .iter()
             .position(|m| ids.contains(&m.id))
             .context("找不到要合并的模块")?;
-        let mut seen = HashSet::new();
         for g in self.modules.iter().filter(|m| ids.contains(&m.id)) {
             for f in &g.file_ids {
                 fresh.add(f);
@@ -549,25 +669,7 @@ impl Plan {
                     fresh.source_ids.push(s.clone());
                 }
             }
-            for (f, why) in &g.shared_reasons {
-                fresh
-                    .shared_reasons
-                    .entry(f.clone())
-                    .and_modify(|s| {
-                        if s != why {
-                            s.push_str(" / ");
-                            s.push_str(why)
-                        }
-                    })
-                    .or_insert(why.clone());
-            }
-            for q in &g.focus {
-                if seen.insert((&q.file_id, q.target(), q.question.trim())) {
-                    let mut next = q.clone();
-                    next.id = format!("q-{}", fresh.focus.len() + 1);
-                    fresh.focus.push(next);
-                }
-            }
+            Self::move_guidance(g, &mut fresh, &g.file_ids.iter().cloned().collect());
         }
         fresh.pending = true;
         self.modules.retain(|m| !ids.contains(&m.id));

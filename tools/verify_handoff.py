@@ -78,6 +78,8 @@ def verify(stage, package):
         for item in module.get("focus", []):
             focus += 1
             item["fileId"] = ids[item["fileId"]]
+            if "relatedFileIds" in item:
+                item["relatedFileIds"] = [ids[key] for key in item["relatedFileIds"]]
             if item.get("line") is not None:
                 data = files[(item["fileId"], item["side"])]
                 chunks = data.decode("utf-8").split("\n")

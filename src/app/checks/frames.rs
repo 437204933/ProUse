@@ -45,6 +45,10 @@ impl Ui {
     }
 }
 pub(super) async fn exercise(ui: &Ui) {
+    if std::env::var_os("PROUSE_WORKSPACE_ONLY").is_some() {
+        ui.workspace_clicks().await;
+        return;
+    }
     ui.capture("home");
     ui.tap("example");
     ui.until(|v| v.opening.is_none()).await;
@@ -105,8 +109,9 @@ pub(super) async fn exercise(ui: &Ui) {
         assert_eq!(v.session().draft.modules, next.modules);
         assert!(v.session().confirmed.is_none());
     });
-    ui.tap("undo");
+    ui.menu("undo");
     ui.read(|v, _| assert_eq!(v.session().draft, original));
+    ui.tap("editor");
     ui.draft_clicks();
     ui.reading_clicks().await;
     ui.act(|v, w, cx| v.style(18, Some(true), w, cx));
@@ -115,15 +120,15 @@ pub(super) async fn exercise(ui: &Ui) {
     ui.capture("dark");
     ui.act(|v, w, cx| v.style(14, Some(false), w, cx));
     ui.capture("light");
-    ui.tap("hide");
+    ui.tree_action("toggle-left");
     ui.capture("hidden");
-    ui.tap("show-tree");
+    ui.tree_action("toggle-left");
     ui.tap("overview");
     ui.overview();
-    ui.tap("whole");
+    ui.tree_action("mark-all");
     ui.capture("batch");
     ui.key("escape");
-    ui.tap("mode");
+    ui.tap("all-files");
     ui.capture("flat");
     ui.overview();
     ui.import(".build/packages/edge").await;
@@ -140,7 +145,7 @@ pub(super) async fn exercise(ui: &Ui) {
     ui.file("m-edge", &ui.get("中文/名字.ts"), None).await;
     ui.capture("unicode");
     ui.file("m-edge", &ui.get("many/long.ts"), None).await;
-    ui.tap("col-end");
+    ui.key("cmd-right");
     ui.capture("long");
     ui.import(".build/packages/flat").await;
     ui.read(|v, _| {
@@ -153,6 +158,7 @@ pub(super) async fn exercise(ui: &Ui) {
     ui.read(|v, _| assert_eq!(v.session().mode, Mode::Flat));
     ui.overview();
     ui.scope_clicks().await;
+    ui.workspace_clicks().await;
     println!("native click sequence complete");
 }
 
@@ -173,6 +179,14 @@ impl Ui {
                 v.validation
             )
         });
+    }
+    fn menu(&self, name: &'static str) {
+        self.tap("more");
+        self.tap(name);
+    }
+    fn tree_action(&self, name: &'static str) {
+        self.tap(("tree-action", 3usize));
+        self.tap(name);
     }
     fn fill_title(&self, title: &str) {
         self.act(|v, w, cx| {
@@ -218,6 +232,7 @@ impl Ui {
             s.draft.clone()
         });
         self.capture("scope-draft");
+        self.tap("editor");
         self.tap("edit-all");
         self.tap(("group", 0usize));
         self.tap(("item", 0usize));
@@ -239,7 +254,7 @@ impl Ui {
         self.act(|v, w, cx| v.style(14, Some(false), w, cx));
         self.capture("overview-daylight");
         // An excluded checkpoint precedes the first visible one in the original.
-        self.tap(("go", 0usize));
+        self.tap(("check", 1usize));
         self.until(|v| !matches!(v.pane, Pane::Loading)).await;
         self.read(|v, _| assert_eq!(v.selection.file.as_ref(), Some(&timer)));
         self.capture("diff-daylight");
@@ -257,26 +272,27 @@ impl Ui {
         self.key("enter");
         self.overview();
         self.read(|v, _| assert!(v.nav.is_none()));
-        self.tap("reset-filter");
-        self.key("down");
-        self.key("space");
+        self.key("cmd-f");
+        self.tap(("tree-action", 0usize));
+        self.tap(("mark-group", 0usize));
         self.read(|v, _| {
             assert!(
                 matches!(&v.dialog, Some(Dialog::Mark(ids)) if ids.len()==2 && !ids.contains(&test))
-            )
+            );
         });
         self.key("escape");
+        self.key("down");
         self.key("down");
         self.key("enter");
         self.until(|v| !matches!(v.pane, Pane::Loading)).await;
         let source = self.get("validate.ts");
         self.read(|v, _| assert_eq!(v.selection.file.as_ref(), Some(&source)));
         self.tap("overview");
-        self.tap(("open-group", 3usize));
+        self.tap(("feature", 1usize));
         self.capture("scope-no-hints");
-        self.tap(("open-group", 0usize));
-        self.tap("mode");
-        self.tap("unread");
+        self.tap(("feature", 0usize));
+        self.tap("all-files");
+        self.tree_action("unread");
         self.key("down");
         self.key("space");
         self.key("space");
@@ -285,17 +301,17 @@ impl Ui {
             assert!(v.nav.is_none());
         });
         self.key("cmd-z");
-        self.tap("unread");
+        self.tree_action("unread");
+        self.tree_action("toggle-left");
         self.key("down");
-        self.tap("hide");
-        self.key("down");
-        self.key("space");
         self.key("enter");
-        self.overview();
-        self.read(|v, _| assert!(v.nav.is_none() && v.session().read_file_ids.is_empty()));
-        self.tap("show-tree");
-        self.tap("mode");
-        self.tap("whole");
+        self.until(|v| !matches!(v.pane, Pane::Loading)).await;
+        self.read(|v, _| {
+            assert!(v.selection.file.is_some() && v.session().read_file_ids.is_empty())
+        });
+        self.tree_action("toggle-left");
+        self.tap(("feature", 0usize));
+        self.tree_action("mark-all");
         self.read(|v, _| {
             assert!(
                 matches!(&v.dialog,Some(Dialog::Mark(ids)) if ids.len()==2 && !ids.contains(&test))
@@ -310,9 +326,9 @@ impl Ui {
                 (2, 3)
             )
         });
-        self.tap("mode");
-        self.tap("unread");
-        self.tap("all");
+        self.tap("all-files");
+        self.tree_action("unread");
+        self.tree_action("mark-all");
         self.read(|v, _| {
             assert!(
                 matches!(&v.dialog,Some(Dialog::Mark(ids)) if ids.len()==3 && !ids.contains(&test))
@@ -324,7 +340,7 @@ impl Ui {
             assert!(!v.session().read_file_ids.contains(&test));
         });
         self.key("cmd-z");
-        self.tap("unread");
+        self.tree_action("unread");
         self.capture("scope-flat");
         self.file(FLAT, &timer, None).await;
         self.key("end");
@@ -335,9 +351,16 @@ impl Ui {
         self.tap("read");
         self.tap("features-only");
         self.overview();
-        self.tap("undo");
+        self.menu("undo");
+        // The toolbar action is disabled for an operation outside the active scope.
+        self.read(|v, _| {
+            assert!(matches!(v.dialog, Some(Dialog::Display)));
+            assert!(v.session().can_undo() && !v.session().can_undo_in(v.scope()));
+            assert!(v.session().read_file_ids.contains(&test));
+        });
+        self.key("escape");
+        self.key("cmd-z"); // The accelerator also rejects it and explains why.
         self.read(|v, _| assert!(v.message.contains("隐藏文件")));
-        self.key("cmd-z"); // No undo across a hidden change.
         self.read(|v, _| {
             assert!(v.session().read_file_ids.contains(&test));
             assert_eq!(
@@ -365,8 +388,8 @@ impl Ui {
         release.send(()).await.unwrap();
         self.until(|v| v.ignored_files > stale).await;
         self.overview();
-        self.tap("mode");
-        self.tap("edit-plan");
+        self.tap(("feature", 0usize));
+        self.menu("edit-plan");
         self.read(|v, _| assert!(v.scope().active() && v.session().mode == Mode::Draft));
         self.tap("cancel-edit");
         self.tap("features-only");
@@ -385,7 +408,7 @@ impl Ui {
         self.tap("features-only");
         self.overview();
         self.capture("scope-empty-flat");
-        self.act(|v, _, _| v.ask_mark(FLAT));
+        self.read(|v, _| assert!(v.visible_ids().is_empty()));
         self.read(|v, _| assert!(v.dialog.is_none() && v.session().read_file_ids.is_empty()));
         self.tap("show-all");
         self.read(|v, _| assert!(!v.scope().active()));
@@ -399,15 +422,15 @@ impl Ui {
         self.capture("edit");
         self.fill_title("输入去抖");
         self.read(|v, _| assert_eq!(v.session().current().unwrap().title, "输入去抖"));
-        self.tap("undo");
-        self.tap("redo");
-        self.tap("undo");
+        self.menu("undo");
+        self.menu("redo");
+        self.menu("undo");
         self.tap(("item", 0usize));
         self.tap("share");
         self.capture("share");
         self.tap("proceed");
         self.coverage(2, 5, 2, 0);
-        self.tap("undo");
+        self.menu("undo");
         self.tap(("item", 0usize));
         self.tap("move");
         self.tap("proceed");
@@ -416,7 +439,7 @@ impl Ui {
             let g = v.session().current().unwrap();
             assert!(g.pending && g.focus.len() == 1);
         });
-        self.tap("undo");
+        self.menu("undo");
         self.tap(("item", 0usize));
         self.tap("remove");
         self.tap("proceed");
@@ -428,26 +451,46 @@ impl Ui {
         self.tap("move");
         self.tap("proceed");
         self.coverage(2, 4, 1, 0);
-        self.tap("undo");
-        self.tap("undo");
+        self.menu("undo");
+        self.menu("undo");
         self.tap(("group", 0usize));
         self.tap(("item", 0usize));
         self.tap("split");
         self.fill_title("输入事件");
         self.coverage(3, 4, 1, 0);
-        self.tap("undo");
+        self.menu("undo");
         self.coverage(2, 4, 1, 0);
+        self.tap(("pick-group", 0usize));
+        self.tap(("pick-group", 1usize));
+        self.tap("feature-editor");
+        self.act(|v, w, cx| {
+            let Some(Dialog::Feature(fields)) = &v.dialog else {
+                panic!()
+            };
+            fields[0].update(cx, |s, cx| s.set_value("调度", w, cx));
+            fields[1].update(cx, |s, cx| s.set_value("输入和重试共用定时调度。", w, cx));
+        });
+        self.draw();
+        self.tap("proceed");
+        self.read(|v, _| {
+            let list = features(v.session().plan(), v.scope());
+            assert_eq!(
+                (list.len(), list[0].files.len(), list[0].members.len()),
+                (1, 3, 2)
+            );
+        });
+        self.menu("undo");
         self.tap(("pick-group", 0usize));
         self.tap(("pick-group", 1usize));
         self.tap("merge");
         self.fill_title("两处调度");
         self.coverage(1, 3, 0, 0);
-        self.tap("undo");
+        self.menu("undo");
         self.coverage(2, 4, 1, 0);
         self.tap("flat");
         self.overview();
         self.read(|v, _| assert_eq!(v.session().mode, Mode::Flat));
-        self.tap("mode");
+        self.tap("to-plan");
         self.coverage(2, 4, 1, 0);
         self.tap("confirm");
         self.overview();
@@ -470,12 +513,13 @@ impl Ui {
         println!("progress {actual:?} / [2, 2, 3]");
     }
     async fn reading_clicks(&self) {
-        for i in [0, 3, 0] {
-            self.tap(("open-group", i as usize));
+        for i in [0usize, 1, 0] {
+            self.tap(("feature", i));
             self.overview();
+            self.read(|v, _| assert_eq!(v.visible_ids().len(), 2));
         }
         self.capture("overview");
-        self.tap(("open-file", 2usize));
+        self.tap(("leaf", 0usize));
         self.until(|v| matches!(v.pane, Pane::Code(_))).await;
         let timer = self.get("timer.ts");
         self.read(|v, _| assert_eq!(v.selection.file.as_ref(), Some(&timer)));
@@ -487,57 +531,56 @@ impl Ui {
         self.key("space");
         self.tap("next");
         assert_eq!(self.code(|v| v.top()), end);
-        self.tap(("expand", 3usize));
-        assert_eq!(self.code(|v| v.top()), end);
-        self.tap(("expand", 3usize));
-        self.tap(("open-file", 5usize));
+        self.tap(("feature", 1usize));
+        self.tap(("leaf", 1usize));
         self.until(|v| matches!(v.pane, Pane::Code(_))).await;
         self.read(|v, _| assert_eq!(v.session().key(), "m-retry"));
         self.code(|v| {
             assert_eq!(v.diff.text, pair);
             assert!(v.top() < end);
         });
-        self.tap(("open-file", 2usize));
+        self.tap(("feature", 0usize));
+        self.tap(("leaf", 0usize));
         self.until(|v| matches!(v.pane, Pane::Code(_))).await;
         assert_eq!(self.code(|v| v.top()), end);
         self.progress([0, 0, 0]);
-        self.tap(("mark", 2usize));
+        self.tap(("leaf-read", 0usize));
         self.progress([1, 1, 1]);
-        for (i, expected) in [(0, [2, 1, 2]), (3, [2, 2, 3]), (0, [0, 1, 1])] {
-            self.tap(("group-mark", i as usize));
+        for (i, expected) in [(0, [2, 1, 2]), (1, [2, 2, 3]), (0, [0, 1, 1])] {
+            self.tap(("mark-group", i as usize));
             self.tap("proceed");
             self.progress(expected);
             self.read(|v, _| assert_eq!(v.selection.file.as_ref(), Some(&timer)));
         }
         self.key("cmd-z");
         self.progress([2, 2, 3]);
-        self.tap("mode");
-        self.tap(("mark", 1usize));
-        self.tap("mode");
+        self.tap("all-files");
+        self.tap(("leaf-read", 1usize));
+        self.tap(("feature", 0usize));
         self.progress([1, 1, 2]);
-        self.tap(("open-file", 2usize));
+        self.tap(("leaf", 0usize));
         self.until(|v| matches!(v.pane, Pane::Code(_))).await;
-        self.tap("unread");
+        self.tree_action("unread");
         self.tap("read");
         self.progress([2, 2, 3]);
         self.read(|v, _| assert_eq!(v.selection.file.as_ref(), Some(&timer)));
-        self.tap("show-file");
-        self.tap("undo");
+        self.tap("clear-unread");
+        self.menu("undo");
         self.progress([1, 1, 2]);
         self.key("escape");
         self.overview();
-        self.tap("edit-plan");
+        self.menu("edit-plan");
         self.tap("edit");
         self.fill_title("临时修改");
         self.tap("cancel-edit");
         self.read(|v, _| assert_eq!(v.session().plan().modules[0].title, "输入校验"));
-        self.tap("edit-plan");
+        self.menu("edit-plan");
         self.tap("edit");
         self.fill_title("重新校验");
         self.tap("confirm");
         self.read(|v, _| assert_eq!(v.session().plan().modules[0].title, "重新校验"));
         self.progress([1, 1, 2]);
-        self.tap(("open-group", 3usize));
+        self.tap(("feature", 1usize));
         self.overview();
         self.tap("library");
         self.import("examples/packages/demo").await;
@@ -545,5 +588,338 @@ impl Ui {
         self.progress([1, 1, 2]);
         self.read(|v, _| assert_eq!(v.session().key(), "m-retry"));
         println!("A06-A10 + A14 native controls passed");
+    }
+}
+
+impl Ui {
+    fn rect(&self, id: impl Into<ElementId>) -> Bounds<Pixels> {
+        let id = id.into();
+        self.frame(|w, _| {
+            w.qa_rect(&id)
+                .unwrap_or_else(|| panic!("not rendered {id:?}"))
+        })
+    }
+    fn send(&self, event: PlatformInput) {
+        self.frame(|w, cx| w.qa_input(event, cx));
+        self.draw();
+    }
+    fn modifiers(&self, down: bool) {
+        self.send(PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+            modifiers: Modifiers {
+                platform: down,
+                ..Default::default()
+            },
+            capslock: Default::default(),
+        }));
+    }
+    fn move_mouse(&self, position: Point<Pixels>, cmd: bool, held: bool) {
+        self.send(PlatformInput::MouseMove(MouseMoveEvent {
+            modifiers: Modifiers {
+                platform: cmd,
+                ..Default::default()
+            },
+            position,
+            pressed_button: held.then_some(MouseButton::Left),
+        }));
+    }
+    fn press(&self, position: Point<Pixels>, cmd: bool, count: usize, release: bool) {
+        let modifiers = Modifiers {
+            platform: cmd,
+            ..Default::default()
+        };
+        let button = MouseButton::Left;
+        self.send(if release {
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                modifiers,
+                button,
+                click_count: count,
+            })
+        } else {
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                modifiers,
+                button,
+                click_count: count,
+                first_mouse: false,
+            })
+        });
+    }
+    fn leaf(&self, path: &str) -> usize {
+        self.read(|v, _| {
+            v.explorer
+                .rows
+                .iter()
+                .position(|e| e.path == path)
+                .unwrap_or_else(|| panic!("missing {path}"))
+        })
+    }
+    fn move_sidebar(&self, id: &'static str, shift: f32) {
+        let start = self.rect(id).center();
+        let end = start + point(px(shift), px(0.));
+        self.move_mouse(start, false, false);
+        self.press(start, false, 1, false);
+        self.move_mouse(end, false, true);
+        self.press(end, false, 1, true);
+        let actual = self.rect(id).center();
+        assert!(
+            (actual.x - end.x).abs() < px(3.),
+            "{id}: {start:?} -> {actual:?}, expected {end:?}"
+        );
+    }
+    fn drag_compare(&self) {
+        let center = self.rect("diff-sash").center();
+        let end = center + point(px(67.), px(0.));
+        self.move_mouse(center, false, false);
+        self.press(center, false, 1, false);
+        self.move_mouse(end, false, true);
+        self.press(end, false, 1, true);
+        let split = self.code(|c| c.split);
+        self.read(|v, _| assert_eq!(split, v.session().split));
+        println!("drag divider {center:?} → {end:?}, saved ratio {split}");
+        assert!(split > 540);
+        let moved = self.rect("diff-sash").center();
+        assert!((moved.x - end.x).abs() < px(3.));
+        self.capture("resized");
+        self.press(moved, false, 1, false);
+        let outside = self.rect("left-sash").center() - point(px(55.), px(0.));
+        self.move_mouse(outside, false, true);
+        self.press(outside, false, 1, true);
+        self.read(|v, _| assert!(v.session().split < 310));
+        let moved = self.rect("diff-sash").center();
+        self.press(moved, false, 2, false);
+        self.press(moved, false, 2, true);
+        assert_eq!(self.code(|c| c.split), 500);
+        self.read(|v, _| assert_eq!(v.session().split, 500));
+    }
+    async fn workspace_clicks(&self) {
+        let path = PathBuf::from(fs::read_to_string(".build/frame-test/fixture-path").unwrap());
+        let parent = path.parent().unwrap();
+        self.import(parent.join("unprepared")).await;
+        self.read(|v, _| {
+            assert!(matches!(&v.dialog,Some(Dialog::Drafts(d)) if d.entries.is_empty()))
+        });
+        self.tap("refresh-drafts");
+        self.until(|v| v.opening.is_none()).await;
+        self.key("escape");
+        let multiple = parent.join("multiple");
+        self.import(&multiple).await;
+        let idx = self.read(|v, _| {
+            let Some(Dialog::Drafts(d)) = &v.dialog else {
+                panic!("expected draft picker")
+            };
+            assert_eq!((d.entries.len(), d.invalid), (2, 1));
+            d.entries
+                .iter()
+                .position(|d| d.path.ends_with("filters"))
+                .unwrap()
+        });
+        self.capture("workspace-choose");
+        self.tap(("draft", idx));
+        self.until(|v| v.opening.is_none() && !v.browse.scanning())
+            .await;
+        self.read(|v, _| assert_eq!(v.session().workspace.as_ref(), Some(&multiple)));
+        self.import(&path).await;
+        self.until(|v| !v.browse.scanning()).await;
+        self.read(|v, _| {
+            assert_eq!(v.session().mode, Mode::Draft);
+            assert_eq!(features(v.session().plan(), v.scope()).len(), 3);
+            let index = v.browse.catalog.workspace.as_ref().unwrap();
+            assert_eq!(index.root, path);
+            assert!(index.paths.contains("src/shared/format.ts"));
+            assert!(
+                !index
+                    .paths
+                    .iter()
+                    .any(|p| p.starts_with(".prouse/") || p.starts_with("archive/") || p == ".env")
+            );
+        });
+        // A failed rebind must not corrupt the existing, usable project.
+        self.act(|v, _, cx| v.set_workspace(Some(path.join("missing-folder")), cx));
+        self.until(|v| !v.browse.scanning()).await;
+        self.read(|v, _| {
+            assert_eq!(v.session().workspace.as_ref(), Some(&path));
+            assert_eq!(v.browse.catalog.workspace.as_ref().unwrap().root, path);
+        });
+        self.act(|v, w, cx| {
+            v.message.clear();
+            v.style(13, Some(true), w, cx);
+        });
+        self.capture("feature-preview");
+        self.tap("confirm");
+        self.read(|v, _| assert_eq!(v.visible_ids().len(), 6));
+        self.capture("feature-overview");
+        for (id, shift) in [("right-sash", -41.), ("left-sash", 26.)] {
+            let initial = self.rect(id).center();
+            self.move_sidebar(id, shift);
+            let point = self.rect(id).center();
+            self.press(point, false, 2, false);
+            self.press(point, false, 2, true);
+            assert_eq!(self.rect(id).center(), initial);
+        }
+        self.tap(("leaf", self.leaf("src/search/results")));
+        self.tap(("tree-action", 2usize));
+        self.until(|v| !v.browse.scanning()).await;
+        self.read(|v, _| assert!(!v.explorer.rows.iter().any(|e| e.path.ends_with("Item.ts"))));
+        self.tap(("leaf", self.leaf("src/search/results")));
+        self.read(|v, _| {
+            assert_eq!(
+                v.explorer.rows[v
+                    .explorer
+                    .rows
+                    .iter()
+                    .position(|e| e.path.ends_with("size.ts"))
+                    .unwrap()]
+                .depth,
+                4
+            )
+        });
+        self.capture("selected-folder");
+        self.tap(("check", 1usize));
+        self.until(|v| matches!(v.pane, Pane::Code(_))).await;
+        self.read(|v, _| assert_eq!(v.visible_ids().len(), 2));
+        self.capture("checkpoint");
+        self.tap("clear-checkpoint");
+        self.read(|v, _| assert_eq!(v.visible_ids().len(), 6));
+        self.tap(("leaf", self.leaf("src/search/index.ts")));
+        self.capture("feature-diff");
+        self.drag_compare();
+        let point_for = |side: usize, line: usize, offset: f32| {
+            let row = self.code(|c| c.diff.locate(side, line).unwrap());
+            let hit = self.rect(("source-line", row * 2 + side));
+            point(hit.left() + px(offset), hit.center().y)
+        };
+        let pos = point_for(1, 1, 86.);
+        self.move_mouse(pos, false, false);
+        self.modifiers(true);
+        self.until(|v| v.browse.previewed().is_some()).await;
+        self.read(|v, _| {
+            let dest = v.browse.previewed().unwrap();
+            assert_eq!(dest.source.path, "src/shared/format.ts");
+            assert_eq!(dest.source.origin, Origin::Workspace);
+            assert_eq!(dest.line, 2);
+        });
+        self.capture("peek");
+        let frame = self.rect("peek-source");
+        assert!(frame.left() > self.rect("left-sash").right());
+        assert!(frame.right() < self.rect("right-sash").left());
+        self.modifiers(false);
+        self.until(|v| v.browse.previewed().is_none()).await;
+        self.modifiers(true);
+        self.until(|v| v.browse.previewed().is_some()).await;
+        self.press(pos, true, 1, false);
+        self.press(pos, true, 1, true);
+        self.modifiers(false);
+        self.until(|v| v.browse.history.len() == 1).await;
+        self.capture("jump");
+        self.key("escape");
+        self.read(|v, _| assert!(v.browse.history.is_empty() && matches!(v.pane, Pane::Code(_))));
+        let pos = point_for(0, 2, 92.);
+        self.move_mouse(pos, true, false);
+        self.press(pos, true, 1, false);
+        self.press(pos, true, 1, true);
+        self.modifiers(false);
+        self.until(|v| !v.browse.history.is_empty()).await;
+        self.read(|v, _| {
+            let loc = &v.browse.history[0].0;
+            assert_eq!(loc.source.path, "src/search/history.ts");
+            assert_eq!(loc.source.origin, Origin::Before);
+        });
+        self.tap("go-back");
+        self.key("cmd-shift-f");
+        self.read(|v, _| assert!(v.browse.show_results()));
+        self.act(|v, w, cx| {
+            v.browse
+                .field
+                .update(cx, |s, cx| s.set_value("workspaceOnly", w, cx))
+        });
+        self.until(|v| v.browse.found_count() == Some(1)).await;
+        self.capture("workspace-search");
+        self.key("enter");
+        self.until(|v| !v.browse.history.is_empty()).await;
+        self.read(|v, _| {
+            assert_eq!(v.browse.history[0].0.source.path, "src/shared/unchanged.ts");
+            assert_eq!(v.visible_ids().len(), 6);
+            assert!(v.session().read_file_ids.is_empty());
+        });
+        self.key("escape");
+        self.read(|v, _| assert!(v.browse.show_results()));
+        self.tap(("result", 0usize));
+        self.until(|v| !v.browse.history.is_empty()).await;
+        self.tap("go-back");
+        self.key("escape");
+        self.read(|v, _| {
+            assert!(
+                v.browse.history.is_empty()
+                    && !v.browse.show_results()
+                    && matches!(v.pane, Pane::Code(_))
+            )
+        });
+        self.tap(("leaf-read", self.leaf("src/search/index.ts")));
+        assert_eq!(self.read(|v, _| v.session().read_file_ids.len()), 1);
+        self.tap(("feature", 1usize));
+        self.read(|v, _| {
+            assert!(
+                v.explorer
+                    .rows
+                    .iter()
+                    .all(|row| row.path == "src" || row.path.starts_with("src/saved"))
+            )
+        });
+        self.tap("all-files");
+        self.tap(("leaf", self.leaf("src")));
+        self.tap(("leaf", self.leaf("src/shared")));
+        self.tap(("leaf", self.leaf("src/shared/unchanged.ts")));
+        self.until(|v| !v.browse.history.is_empty()).await;
+        self.capture("all-files");
+        self.key("escape");
+        self.key("cmd-f");
+        self.act(|v, w, cx| {
+            v.search
+                .update(cx, |field, cx| field.set_value("long-component", w, cx))
+        });
+        self.until(|v| v.query == "long-component").await;
+        self.read(|v, _| {
+            assert!(v.explorer.finding);
+            assert!(
+                v.explorer
+                    .rows
+                    .iter()
+                    .any(|e| e.path.ends_with("deeply-nested-long-component.ts")),
+                "no matches for path filter among {} indexed files",
+                v.browse.catalog.workspace.as_ref().unwrap().paths.len()
+            );
+        });
+        self.capture("deep-tree");
+        self.tap(("leaf", self.leaf("web")));
+        self.read(|v, _| assert_eq!(v.explorer.rows.len(), 1));
+        self.tap(("tree-action", 1usize));
+        self.read(|v, _| assert_eq!(v.explorer.rows.len(), 11));
+        self.key("escape");
+        self.tree_action("unread");
+        self.key("cmd-f");
+        self.key("escape");
+        self.read(|v, _| {
+            assert!(v.only_unread && !v.explorer.finding);
+            assert!(!v.explorer.rows.iter().any(|r| r.path == "web"));
+        });
+        self.tap("clear-unread");
+        self.read(|v, _| assert!(v.explorer.rows.iter().any(|r| r.path == "web")));
+        self.tap(("feature", 0usize));
+        self.act(|v, w, cx| v.style(14, Some(false), w, cx));
+        self.capture("feature-light");
+        self.tap(("leaf", self.leaf("src/search/index.ts")));
+        self.until(|v| matches!(v.pane, Pane::Code(_))).await;
+        self.capture("feature-diff-light");
+        self.tap("library");
+        self.import(&path).await;
+        self.read(|v, _| {
+            assert_eq!(v.session().read_file_ids.len(), 1);
+            assert_eq!(v.session().mode, Mode::Modules);
+            assert_eq!(v.session().workspace.as_ref(), Some(&path));
+        });
+        println!(
+            "Workspace discovery, feature and checkpoint trees, divider drag, hover + jump on both sides, search, mark, persistence passed"
+        );
     }
 }

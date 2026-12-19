@@ -4127,6 +4127,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "prouse"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "async-channel 2.5.0",
+ "diff",
+ "gpui",
+ "gpui-component",
+ "icu_normalizer",
+ "ignore",
+ "regex",
+ "rustix 1.0.8",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "unicode-segmentation",
+ "url",
+]
+
+[[package]]
 name = "psm"
 version = "0.1.26"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4491,23 +4512,6 @@ dependencies = [
  "svgtypes",
  "tiny-skia",
  "usvg",
-]
-
-[[package]]
-name = "prouse"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-channel 2.5.0",
- "diff",
- "gpui",
- "gpui-component",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "unicode-segmentation",
- "url",
 ]
 
 [[package]]

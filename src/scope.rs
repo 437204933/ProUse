@@ -93,7 +93,16 @@ fn classify_path(path: &str) -> Category {
     // A bare spec.ts may define a schema. AB tests are also a production feature.
     if matches!(
         stem,
-        "ab-test" | "ab_test" | "a-b-test" | "a_b_test" | "abtest"
+        "ab-test"
+            | "ab_test"
+            | "a-b-test"
+            | "a_b_test"
+            | "abtest"
+            | "ab-tests"
+            | "ab_tests"
+            | "a-b-tests"
+            | "a_b_tests"
+            | "abtests"
     ) {
         return Category::Feature;
     }
@@ -268,6 +277,8 @@ mod tests {
             "domain/spec/JobSpec.ts",
             "interfaces/spec.ts",
             "src/ab-test.ts",
+            "src/ab-tests.ts",
+            "src/ab_tests.ts",
             "lib/ab_test.swift",
             "experiment/ABTest.java",
             "specification.tsx",

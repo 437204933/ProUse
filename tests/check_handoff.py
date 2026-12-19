@@ -48,3 +48,24 @@ with tempfile.TemporaryDirectory() as temp:
         run("side-" + str(n), 1)
         p.write_bytes(original)
     run("restored", 0)
+
+    # Published file IDs differ from the stage's keys, including secondary
+    # references. A missing secondary or a changed feature must fail comparison.
+    sys.path.insert(0, str(Path("tools").resolve()))
+    from samples import create_workspace, sample
+
+    project = base / "market"
+    create_workspace(project)
+    demo = project / ".prouse/search"
+    stage, data = sample("workspace")
+    for item in stage["files"]:
+        for side in ("before", "after"):
+            item[side] = f"{item['key']}-{side}"
+            (base / item[side]).write_bytes(data[item["key"], side])
+    run("workspace", 0)
+    original = deepcopy(stage)
+    stage["plan"]["modules"][0]["focus"][0].pop("relatedFileIds")
+    run("missing-related", 1)
+    stage = deepcopy(original)
+    stage["plan"]["modules"][0]["feature"]["summary"] = "private-canary"
+    run("changed-outcome", 1)

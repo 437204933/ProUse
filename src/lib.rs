@@ -7,4 +7,8 @@ pub mod model;
 pub mod scope;
 pub mod session;
 
+pub mod features;
+pub mod navigation;
 pub mod storage;
+pub mod tree;
+pub mod workspace;

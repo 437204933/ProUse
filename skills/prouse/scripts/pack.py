@@ -90,7 +90,7 @@ class PrivateDirectory:
                 child = os.open(part, parent_flags, dir_fd=parent)
                 os.close(parent)
                 parent = child
-            return os.open(parts[-1], flags, dir_fd=parent)
+            return os.open(parts[-1], flags, mode=0o600, dir_fd=parent)
         finally:
             os.close(parent)
 
@@ -194,6 +194,46 @@ def strings(obj, fields):
         require(isinstance(obj.get(key, ""), str), "Expected text for " + key)
 
 
+def display_name(s):
+    return unicodedata.normalize("NFKC", s).strip().casefold()
+
+
+# isprintable handles controls, separators and format characters. Exclude
+# invisible fillers and default-ignorable nonspacing marks as well, without
+# banning ordinary accents or combining marks used by natural languages.
+INVISIBLE = re.compile(
+    r"[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]"
+)
+
+
+def printable_line(s):
+    return s.isprintable() and not INVISIBLE.search(s)
+
+
+def feature(group, outcomes, *, complete=True):
+    """One explicit user outcome may cover several independently anchored behaviors."""
+    title = group["title"]
+    require(printable_line(title), "Use a visible, single-line module title")
+    if complete:
+        require(title == title.strip() and len(title) <= 64 and substance(title),
+                "Use a short module title with letters or digits, without surrounding whitespace")
+    if "feature" not in group:
+        name = display_name(group["title"])
+        require(outcomes.setdefault(name, None) is None, "An explicit feature hides a different module title")
+        return None
+    value = group["feature"]
+    check_fields(value, "title summary", "title summary")
+    for key, bound in (("title", 64), ("summary", 160)):
+        s = value[key]
+        require(isinstance(s, str) and 0 < len(s) <= bound and s == s.strip()
+                and substance(s) and printable_line(s),
+                "Use a short, single-line feature " + key)
+    name = display_name(value["title"])
+    require(outcomes.setdefault(name, value) is not None, "An explicit feature hides a different module title")
+    require(outcomes[name] == value, "Use consistent spelling and summary per feature")
+    return value
+
+
 def gaps(plan):
     """Track each missing guide field separately so a revision cannot trade one gap for another."""
     missing = set()
@@ -268,6 +308,7 @@ def validate(manifest, lengths, *, complete=True):
         "Invalid plan",
     )
     source_ids, group_ids, titles, coverage = set(), set(), set(), set()
+    outcomes = {}
     for src in plan.get("sources", []):
         check_fields(src, "id label locator status", "id label status")
         strings(src, "label locator status")
@@ -275,12 +316,13 @@ def validate(manifest, lengths, *, complete=True):
     for group in plan["modules"]:
         check_fields(
             group,
-            "id title purpose scope importance reason fileIds focus sourceIds sharedReasons pending",
+            "id title purpose scope importance reason fileIds focus sourceIds sharedReasons pending feature",
             "id title importance fileIds",
         )
         unique_id(group, group_ids)
         strings(group, "title purpose scope reason importance")
-        title = group["title"].strip().casefold()
+        feature(group, outcomes, complete=complete)
+        title = display_name(group["title"])
         members = group["fileIds"]
         require(
             isinstance(members, list) and len(set(members)) == len(members) and set(members) <= files.keys(),
@@ -313,11 +355,15 @@ def validate(manifest, lengths, *, complete=True):
         )
         used = set()
         for hint in group.get("focus", []):
-            check_fields(hint, "id fileId question rationale side line symbol", "id fileId question")
+            check_fields(hint, "id fileId question rationale side line symbol relatedFileIds", "id fileId question")
             unique_id(hint, used)
             strings(hint, "question rationale")
             fid = hint["fileId"]
             require(fid in members and hint["question"].strip(), "Focus outside its owning module")
+            related = hint.get("relatedFileIds", [])
+            require(isinstance(related, list) and all(isinstance(k, str) and k in members for k in related)
+                    and fid not in related and len(set(related)) == len(related),
+                    "Related files must be distinct members of the same module")
             require(hint.get("symbol") is None or isinstance(hint["symbol"], str), "Invalid symbol")
             if hint.get("line") is None and hint.get("side") is None:
                 require(not hint.get("symbol"), "A symbol needs a valid original location")
@@ -359,6 +405,56 @@ def check(path, *, complete=True):
     return validate(manifest, lengths, complete=complete)
 
 
+def workspace_output(destination):
+    """Only the host-chosen output path can opt in. Never read a root from a manifest."""
+    container = destination.parent
+    root = container.parent
+    # Deny these directories (including macOS system aliases) before mkdir.
+    system = Path(destination.anchor)
+    var = system / "var"
+    blocked = (system, Path.home(), system / "tmp", var, var / "tmp", Path(tempfile.gettempdir()))
+    require(destination.is_absolute() and root.is_dir()
+            and not any(p.is_dir() and root.samefile(p) for p in blocked),
+            "Choose an absolute output path in an existing project directory")
+    require(valid_path(destination.name) and not destination.name.startswith("."),
+            "Choose a visible draft name")
+    container.mkdir(mode=0o700, exist_ok=True)
+    folder = PrivateDirectory(container)
+    require(folder.identity.st_uid == os.getuid() and not folder.identity.st_mode & 0o077,
+            "Use a private .prouse directory (0700), or store outside the workspace")
+    ignore = container / ".gitignore"
+    if not os.path.lexists(ignore):
+        fd = folder.open_relative([".gitignore"], os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "wb") as out:
+            out.write(b"*\n")
+    require(folder.read(".gitignore") in (b"*", b"*\n", b"*\r\n"),
+            "Unexpected .prouse/.gitignore. Use a new private output outside this workspace")
+
+
+def revision_check(checked, previous):
+    if previous is not None:
+        after = gaps(checked["plan"])
+        require(not (after - gaps(previous)), "Revision introduced new guidance gaps")
+        for old, new in zip(previous["modules"], checked["plan"]["modules"], strict=True):
+            if old.get("pending") and not new.get("pending"):
+                require(not any(gap[0] == new["id"] for gap in after), "Still missing shared guidance")
+                shared = {
+                    f for f in new["fileIds"] if sum(f in m["fileIds"] for m in previous["modules"]) > 1
+                }
+                require(
+                    shared <= {q["fileId"] for q in new.get("focus", []) if q.get("line")},
+                    "Keep pending while a shared location is unresolved",
+                )
+
+
+def verify_copy(package, encoded, content):
+    """Compare every byte with the prevalidated inputs before the atomic publish."""
+    source = PrivateDirectory(package)
+    require(source.read("manifest.json") == encoded, "Manifest changed while writing")
+    for h, data in content.items():
+        require(source.read("blobs/" + h) == data, "Content changed while writing")
+
+
 def publish(header, files, plan, content, destination, *, previous=None):
     destination = Path(destination)
     boundary(destination)
@@ -366,7 +462,31 @@ def publish(header, files, plan, content, destination, *, previous=None):
     manifest = {k: header[k] for k in ("title", "sourceLabel", "beforeLabel", "afterLabel")}
     manifest.update(schemaVersion=1, files=files, plan=plan)
     manifest["snapshotId"] = snapshot_id(manifest)
-    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Preserve editable drafts, but never present the last unresolved
+    # group as repaired while the complete package would still fail.
+    final_repair = (
+        previous is not None
+        and any(g.get("pending") for g in previous["modules"])
+        and not any(g.get("pending") for g in plan["modules"])
+    )
+    complete = previous is None or final_repair
+    # Validate the serialized representation and every reference before creating
+    # either kind of output directory. Byte-for-byte readback below deliberately
+    # avoids hashing, decoding and validating the same inputs a second time.
+    encoded = encode(manifest)
+    lengths = {}
+    for key, blob in content.items():
+        require(DIGEST.fullmatch(key) and sha(blob) == key, "Changed source content")
+        lengths[key] = line_count(blob)
+    checked = validate(json.loads(encoded), lengths, complete=complete)
+    revision_check(checked, previous)
+    workspace_depth = sum(p.casefold() == ".prouse" for p in destination.absolute().parts)
+    if workspace_depth:
+        require(workspace_depth == 1 and destination.parent.name == ".prouse",
+                "Use .prouse/<draft-name> directly below the workspace")
+        workspace_output(destination)
+    else:
+        destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     published_parent = boundary(destination.parent)
     publish_identity = os.lstat(published_parent)
     require(stat.S_ISDIR(publish_identity.st_mode), "Expected output directory")
@@ -375,30 +495,9 @@ def publish(header, files, plan, content, destination, *, previous=None):
         (package / "blobs").mkdir(mode=0o700, parents=True)
         package.chmod(0o700)
         for h, data in content.items():
-            require(DIGEST.fullmatch(h) and sha(data) == h, "Changed source content")
             (package / "blobs" / h).write_bytes(data)
-        (package / "manifest.json").write_bytes(encode(manifest))
-        # Preserve editable drafts, but never present the last unresolved
-        # group as repaired while the complete package would still fail.
-        final_repair = (
-            previous is not None
-            and any(g.get("pending") for g in previous["modules"])
-            and not any(g.get("pending") for g in plan["modules"])
-        )
-        checked = check(package, complete=previous is None or final_repair)
-        if previous is not None:
-            after = gaps(checked["plan"])
-            require(not (after - gaps(previous)), "Revision introduced new guidance gaps")
-            for old, new in zip(previous["modules"], checked["plan"]["modules"], strict=True):
-                if old.get("pending") and not new.get("pending"):
-                    require(not any(gap[0] == new["id"] for gap in after), "Still missing shared guidance")
-                    shared = {
-                        f for f in new["fileIds"] if sum(f in m["fileIds"] for m in previous["modules"]) > 1
-                    }
-                    require(
-                        shared <= {q["fileId"] for q in new.get("focus", []) if q.get("line")},
-                        "Keep pending while a shared location is unresolved",
-                    )
+        (package / "manifest.json").write_bytes(encoded)
+        verify_copy(package, encoded, content)
         current = boundary(destination.parent)
         require(
             current == published_parent and os.path.samestat(publish_identity, os.lstat(current)),
@@ -429,6 +528,11 @@ def build(spec, data, destination):
         group["sharedReasons"] = {index[f]: why for f, why in group.get("sharedReasons", {}).items()}
         for hint in group.get("focus", []):
             hint["fileId"] = index[hint["fileId"]]
+            if "relatedFileIds" in hint:
+                require(isinstance(hint["relatedFileIds"], list)
+                        and all(isinstance(f, str) and f in index for f in hint["relatedFileIds"]),
+                        "Expected related file keys from the input")
+                hint["relatedFileIds"] = [index[f] for f in hint["relatedFileIds"]]
     return publish(spec, files, plan, content, destination)
 
 
@@ -494,12 +598,12 @@ def revise(path, plan_path, destination):
     )
 
     def choices(p):
-        return [(m["id"], m["title"], m["fileIds"], m["importance"]) for m in p["modules"]]
+        return [(m["id"], m["title"], m["fileIds"], m["importance"], m.get("feature")) for m in p["modules"]]
 
     require(
         choices(plan) == choices(previous)
         and plan.get("preferFlat", False) == previous.get("preferFlat", False),
-        "Do not change the user's membership, order, titles, importance or mode",
+        "Do not change the user's features, membership, order, titles, importance or mode",
     )
     for field in ("sources", "openQuestions"):
         require(
@@ -548,13 +652,14 @@ def revise(path, plan_path, destination):
             )
             extended = True
         if old.get("pending") and not new.get("pending"):
+            feature(new, {}, complete=True)
             shared = {f for f in old["fileIds"] if sum(f in m["fileIds"] for m in previous["modules"]) > 1}
             require(
                 all(substance(new.get(f, "")) for f in ("title", "importance", "purpose", "scope", "reason"))
                 and new["fileIds"]
                 and new.get("focus")
                 and sum(
-                    m["title"].strip().casefold() == new["title"].strip().casefold() for m in plan["modules"]
+                    display_name(m["title"]) == display_name(new["title"]) for m in plan["modules"]
                 )
                 == 1
                 and all(q.get("line") is not None for q in new["focus"])
@@ -579,11 +684,14 @@ def revise(path, plan_path, destination):
         require(list(updated)[: len(order)] == order, "Keep existing questions in order")
         for q in old.get("focus", []):
             newer = updated.get(q["id"], {})
+            links = q.get("relatedFileIds", [])
+            require(links == newer.get("relatedFileIds", []) or (old.get("pending") and not links),
+                    "Only supply missing file links to a pending question")
             require(
                 all(
                     newer.get(k) == v
                     for k, v in q.items()
-                    if v is not None and (not isinstance(v, str) or v.strip())
+                    if k != "relatedFileIds" and v is not None and (not isinstance(v, str) or v.strip())
                 ),
                 "Retain the user's questions and existing evidence",
             )

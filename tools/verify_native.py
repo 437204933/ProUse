@@ -27,7 +27,8 @@ for name in ("edge", "large"):
 subprocess.run(["cargo", "build", "--release", "--features", "qa", *flags], check=True)
 with tempfile.TemporaryDirectory(prefix="reader-verification-") as t:
     binary = Path(t) / "verify"
-    shutil.copy2(root / "target/release/prouse", binary)
+    target = root / os.environ.get("CARGO_TARGET_DIR", "target")
+    shutil.copy2(target / "release/prouse", binary)
 
     def run(option="", env=None):
         result = subprocess.run(

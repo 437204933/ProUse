@@ -72,6 +72,48 @@ def sample(kind):
                 data[key, s] = v if isinstance(v, bytes) else v.encode()
 
     groups = spec["plan"]["modules"]
+    if kind == "workspace":
+        spec.update(title="商品搜索与收藏", sourceLabel="本机示例", beforeLabel="原有搜索", afterLabel="搜索体验升级")
+        spec["plan"]["sources"][0].update(label="检索交互约定", locator="合成示例")
+        def source(key, path, old, new):
+            file(key, old, new, "src/" + path)
+        before = """import { formatName } from '../shared/format';
+import { recent } from './history';
+
+export function search(query: string) {
+  const q = query;
+  if (!q) return [];
+  return recent(q).map(formatName);
+}
+"""
+        after = before.replace("= query;", "= query.trim();").replace("return [];", "return recent().slice(0, 5);")
+        source("input","search/index.ts",before,after)
+        source("history","search/history.ts","export function recent(q: string) { return cache(q); }\n",
+               "export function recent(q = '') { return cache(q); }\n")
+        source("item","search/results/Item.ts","export const lines = 1;\n","export const lines = 2;\n")
+        source("empty","search/results/Empty.ts","export const retry = false;\n","export const retry = true;\n")
+        source("size","search/results/list/size.ts","export const limit = 20;\n","export const limit = 50;\n")
+        source("reset","search/results/list/scroll.ts","reset(0);\n","if (newQuery) reset(0);\n")
+        source("card","saved/Card.ts","show(item);\n","show(item, saved);\n")
+        source("save","saved/store.ts","add(item);\n","if (!saved) add(item);\n")
+        source("limit","network/retry.ts","retry(3);\n","retry(1);\n")
+        source("error","network/notify.ts","hide();\n","showRetry();\n")
+        source("test","search/search.spec.ts","match('');\n","match(' ');\n")
+        groups.extend([
+            group("entry","搜索输入",["input","history","test"],"空白输入回到最近搜索。","入口", "空输入显示历史",
+                  [dict(hint("input","输入全是空格时，是否回到最近搜索？",6,"空输入最多展示五条历史，不发送请求。"),relatedFileIds=["history"]),
+                   hint("history","历史列表是否能在无关键词时读取？",1,"未传关键词时使用空字符串。")]),
+            group("results","结果展示",["item","empty","size","reset"],"搜索结果保留更完整的商品名称。","列表","阅读更多内容",
+                  [dict(hint("item","长商品名是否保留两行？",1,"同时检查空结果提示的重试入口。"),relatedFileIds=["empty"]),
+                   dict(hint("reset","加载下一页时滚动位置是否保持？",1,"仅在更换搜索词后回到顶部。"),relatedFileIds=["size"])]),
+            group("saved","收藏商品",["card","save"],"已收藏的商品会显示标记，重复点击不会新增记录。","商品","防止重复",
+                  [dict(hint("save","重复收藏是否只会保留一条？",1),relatedFileIds=["card"])]),
+            group("network","请求失败与重试",["limit","error"],"搜索失败后减少自动重试次数，并允许手动重试。","请求","减少等待",
+                  [dict(hint("limit","自动重试后能否手动重试？",1),relatedFileIds=["error"])])
+        ])
+        for g in groups[:2]:
+            g["feature"] = dict(title="搜索与结果浏览",summary="清空搜索框后显示最近搜索，翻页时保留浏览位置。")
+        return spec,data
     if kind in {"scope", "scope-empty"}:
         spec["title"] = "阅读范围 · 延迟任务"
         file("setup", None, "export const ready = true;\n", "__tests__/setup.ts")
@@ -249,10 +291,34 @@ def sample(kind):
     return spec, data
 
 
+def create_workspace(project):
+    """Create a self-contained, synthetic review in a fresh directory."""
+    project = project.absolute()
+    project.mkdir(mode=0o700)
+    spec, data = sample("workspace")
+    manifest = pack.build(spec, data, project / ".prouse" / "search")
+    for item in spec["files"]:
+        target = project / item["newPath"]
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_bytes(data[item["key"], "after"])
+    shared = project / "src/shared"
+    shared.mkdir()
+    (shared / "format.ts").write_text(
+        "// 商品名称\nexport function formatName(name: string) {\n  return name.trim();\n}\n", encoding="utf-8"
+    )
+    (shared / "unchanged.ts").write_text("export const workspaceOnly = 42;\n")
+    return manifest
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
-    p.add_argument("--kind", choices=("demo", "edge", "large", "flat", "scope", "scope-empty"), default="demo")
+    p.add_argument("--kind", choices=("demo", "edge", "large", "flat", "scope", "scope-empty", "workspace", "project"), default="demo")
     args = p.parse_args()
-    result = pack.build(*sample(args.kind), args.output)
-    print(args.output / "manifest.json", len(result["files"]), len(result["plan"]["modules"]))
+    if args.kind == "project":
+        result = create_workspace(args.output)
+        folder = args.output / ".prouse" / "search"
+    else:
+        result = pack.build(*sample(args.kind), args.output)
+        folder = args.output
+    print(folder / "manifest.json", len(result["files"]), len(result["plan"]["modules"]))

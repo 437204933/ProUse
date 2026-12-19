@@ -11,6 +11,9 @@ type Field = Entity<InputState>;
 pub(super) enum Dialog {
     Forget(String),
     Display,
+    Tree,
+    Drafts(workspace::Drafts),
+    Feature([Field; 2]),
     Rank,
     Reset,
     DeleteGroup,
@@ -27,7 +30,7 @@ pub(super) enum Dialog {
     },
     Focus {
         file: String,
-        index: Option<usize>,
+        question_id: Option<String>,
         fields: [Field; 4],
         side: String,
     },
@@ -35,9 +38,10 @@ pub(super) enum Dialog {
 }
 
 fn input(w: &mut Window, cx: &mut Context<Reader>, value: &str, hint: &'static str) -> Field {
-    let initial = value.to_owned();
+    let initial = value.replace(['\r', '\n'], " ");
     cx.new(|cx| {
         InputState::new(w, cx)
+            .validate(|text, _| !text.contains(['\n', '\r']))
             .placeholder(hint)
             .default_value(initial)
     })
@@ -64,6 +68,21 @@ fn sentence(group: &Module) -> String {
     )
 }
 impl Reader {
+    pub(super) fn feature_form(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .session()
+            .plan()
+            .modules
+            .iter()
+            .find(|m| self.merge_groups.contains(&m.id))
+            .and_then(|m| m.feature.as_ref())
+            .cloned()
+            .unwrap_or_default();
+        self.dialog(Dialog::Feature([
+            input(w, cx, &current.title, "例如  订单支付"),
+            input(w, cx, &current.summary, "一句话描述该功能能做什么"),
+        ]));
+    }
     pub(super) fn form(&mut self, mode: FormMode, w: &mut Window, cx: &mut Context<Self>) {
         let blank = Module::default();
         let m = if mode == FormMode::Edit {
@@ -102,15 +121,22 @@ impl Reader {
     pub(super) fn focus_form(
         &mut self,
         id: &str,
-        index: Option<usize>,
+        question_id: Option<&str>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let current = self.session().current();
-        let q = index
-            .and_then(|i| current?.focus.get(i))
-            .cloned()
-            .unwrap_or_default();
+        let q = if let Some(key) = question_id {
+            let Some(q) =
+                current.and_then(|m| m.focus.iter().find(|q| q.id == key && q.file_id == id))
+            else {
+                self.toast("检查点已更新，请重新打开", cx);
+                return;
+            };
+            q.clone()
+        } else {
+            Focus::default()
+        };
         let default = if self.snap().meta(id, 1).is_none() {
             "before"
         } else {
@@ -134,7 +160,7 @@ impl Reader {
         ];
         self.dialog(Dialog::Focus {
             file: id.into(),
-            index,
+            question_id: question_id.map(str::to_string),
             fields,
             side: q.side.unwrap_or_else(|| default.into()),
         });
@@ -165,7 +191,10 @@ impl Reader {
         let mode = *mode;
         let keep = keep.clone();
         let importance = importance.clone();
-        ensure!(!title.is_empty(), "请填写模块名称");
+        ensure!(
+            valid_title(&title),
+            "请输入 1 到 64 个字符的单行模块名称，包含文字或数字"
+        );
         ensure!(rank(&importance) != "未选", "请选择重要性");
         let from = self.session().selected.clone();
         let selected = self.chosen.clone();
@@ -193,7 +222,7 @@ impl Reader {
         };
         ensure!(
             !plan.modules.iter().any(|m| m.id != fresh.id
-                && m.title.trim().to_lowercase() == fresh.title.to_lowercase()
+                && display_name(&m.title) == display_name(&fresh.title)
                 && !(mode == FormMode::Merge && merge.contains(&m.id))),
             "已有同名模块"
         );
@@ -222,7 +251,7 @@ impl Reader {
     fn save_focus(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let Some(Dialog::Focus {
             file,
-            index,
+            question_id,
             fields,
             side,
         }) = &self.dialog
@@ -237,19 +266,30 @@ impl Reader {
             Some(num.parse::<i64>().context("请填写原文件的正整数行号")?)
         };
         let owner = self.session().selected.clone();
-        let index = *index;
         let m = self.session().current().context("模块已移除")?;
+        let original = question_id
+            .as_ref()
+            .map(|key| {
+                m.focus
+                    .iter()
+                    .find(|q| &q.id == key && q.file_id == *file)
+                    .context("检查点已移除")
+            })
+            .transpose()?;
+        let editing = original.is_some();
         let mut serial = m.focus.len() + 1;
         while m.focus.iter().any(|q| q.id == format!("q-{serial}")) {
             serial += 1;
         }
-        let id = index
-            .and_then(|n| m.focus.get(n))
+        let id = original
             .map(|q| q.id.clone())
             .unwrap_or_else(|| format!("q-{serial}"));
         let focus = Focus {
             id,
             file_id: file.clone(),
+            related_file_ids: original
+                .map(|q| q.related_file_ids.clone())
+                .unwrap_or_default(),
             question,
             rationale,
             side: line.map(|_| side.clone()),
@@ -262,8 +302,13 @@ impl Reader {
         );
         self.edit(cx, |p| {
             let m = p.group_mut(&owner).context("找不到本模块")?;
-            if let Some(i) = index {
-                m.focus[i] = focus;
+            if editing {
+                let old = m
+                    .focus
+                    .iter_mut()
+                    .find(|q| q.id == focus.id)
+                    .context("检查点已移除")?;
+                *old = focus;
             } else {
                 m.focus.push(focus);
             }
@@ -324,7 +369,7 @@ impl Reader {
             d = d
                 .child(label(
                     format!(
-                        "选中 {} 个文件，新模块全部保留。原模块还剩 {left} 个文件，无新增漏项。",
+                        "选中 {} 个文件，原模块还剩 {left} 个。检查点随主文件移动，跨组关联会解除。",
                         self.chosen.len()
                     ),
                     p.weak,
@@ -371,6 +416,27 @@ impl Reader {
             p.text,
             14.,
         ));
+        if kind == Transfer::Move && !self.session().selected.is_empty() {
+            area = area.child(label("检查点随主文件移动，跨组关联会解除。", p.weak, 13.));
+        } else if kind == Transfer::Remove
+            && let Some(group) = self.session().current()
+        {
+            let n = group
+                .focus
+                .iter()
+                .filter(|q| self.chosen.contains(&q.file_id))
+                .count();
+            let notes = group
+                .shared_reasons
+                .keys()
+                .filter(|id| self.chosen.contains(*id))
+                .count();
+            area = area.child(label(
+                format!("本组将移除 {n} 个检查点和 {notes} 条共享说明，可按 ⌘Z 撤销。"),
+                p.warn,
+                13.,
+            ));
+        }
         if kind != Transfer::Remove {
             let mut count = 0;
             for (i, m) in plan
@@ -436,9 +502,10 @@ impl Reader {
         Ok(())
     }
     fn use_candidate(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        self.reset_pane(cx);
+        self.capture(cx);
         let b = self.book_mut();
         b.session.accept_candidate(&b.snapshot)?;
+        self.clear_pane();
         self.chosen.clear();
         self.merge_groups.clear();
         self.clear_filter(w, cx);
@@ -520,11 +587,11 @@ impl Reader {
             }
             Dialog::Focus {
                 file,
-                index,
+                question_id,
                 fields,
                 side,
             } => {
-                title = if index.is_some() {
+                title = if question_id.is_some() {
                     "编辑核查点"
                 } else {
                     "添加核查点"
@@ -563,7 +630,7 @@ impl Reader {
                     )
                     .child(field("原文件行号", &fields[2], p))
                     .child(field("符号", &fields[3], p));
-                if let Some(idx) = *index {
+                if let Some(key) = question_id.clone() {
                     let id = self.session().selected.clone();
                     foot = foot.child(self.btn(
                         "remove-q",
@@ -573,8 +640,7 @@ impl Reader {
                         move |v, _, cx| {
                             v.edit(cx, |plan| {
                                 let m = plan.group_mut(&id).context("模块已移除")?;
-                                m.focus.remove(idx);
-                                Ok(())
+                                m.remove_check(&key)
                             });
                         },
                     ));
@@ -669,8 +735,8 @@ impl Reader {
                     .child(strong(sentence(group), p.text, 14.))
                     .child(label(
                         format!(
-                            "仅移除本模块的引用。调整后 {} 个文件待归类。",
-                            affected.missing.len()
+                            "一并移除本组的 {} 个检查点和 {} 条共享说明。调整后 {} 个文件待归类，可按 ⌘Z 撤销。",
+                            group.focus.len(),group.shared_reasons.len(),affected.missing.len()
                         ),
                         p.warn,
                         14.,
@@ -740,6 +806,7 @@ impl Reader {
                         let change = v.state().toggle(&ids);
                         v.close_dialog();
                         v.nav = None;
+                        v.explorer.invalidate();
                         v.persist(cx);
                         v.toast(change.summary(), cx);
                         Ok(())
@@ -851,9 +918,306 @@ impl Reader {
                     ))
                     .child(self.primary("仅移除记录", cx, move |v, _, _| v.forget(&b, false)));
             }
+            Dialog::Feature(fields) => {
+                title = "归入同一功能";
+                body = body
+                    .child(label(
+                        format!(
+                            "已选 {} 个模块。检查点和文件归属保持不变。",
+                            self.merge_groups.len()
+                        ),
+                        p.weak,
+                        14.,
+                    ))
+                    .child(field("功能名称", &fields[0], p))
+                    .child(field("功能描述", &fields[1], p));
+                let names = self.merge_groups.clone();
+                foot = foot.child(self.btn(
+                    "unset-feature",
+                    "取消归组",
+                    Kind::Quiet,
+                    cx,
+                    move |v, _, cx| {
+                        v.edit(cx, |plan| {
+                            for m in &mut plan.modules {
+                                if names.contains(&m.id) {
+                                    m.feature = None;
+                                }
+                            }
+                            Ok(())
+                        });
+                    },
+                ));
+                let [a, b] = fields.clone();
+                foot = foot.child(self.primary("保存到草案", cx, move |v, _, cx| {
+                    let feature = Feature {
+                        title: text(&a, cx),
+                        summary: text(&b, cx),
+                    };
+                    ensure!(
+                        valid_title(&feature.title)
+                            && feature.summary.chars().count() <= 160
+                            && feature.summary.chars().any(char::is_alphanumeric)
+                            && printable_line(&feature.summary),
+                        "名称限 64 个字符，描述限 160 个字符，均须包含文字或数字且不换行"
+                    );
+                    let names = v.merge_groups.clone();
+                    v.edit(cx, |plan| {
+                        for m in &mut plan.modules {
+                            if names.contains(&m.id) {
+                                m.feature = Some(feature.clone());
+                            }
+                        }
+                        Ok(())
+                    });
+                    Ok(())
+                }));
+            }
+            Dialog::Drafts(drafts) => {
+                title = "工作区草稿";
+                body = body.child(strong(
+                    drafts
+                        .root
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    p.weak,
+                    13.,
+                ));
+                if drafts.entries.is_empty() {
+                    body=body.child(label("这里还没有可用的草稿。让 Agent 在当前项目运行 $prouse，生成 .prouse/ 下的阅读包后再打开工作区。",p.text,14.).line_height(px(23.)));
+                }
+                for (i, draft) in drafts.entries.iter().enumerate() {
+                    let path = draft.path.clone();
+                    body = body.child(
+                        col()
+                            .id(("draft", i))
+                            .w(px(526.))
+                            .flex_none()
+                            .p_2()
+                            .rounded_md()
+                            .gap_1()
+                            .child(
+                                strong(draft.title.clone(), p.text, 15.)
+                                    .w(px(508.))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden(),
+                            )
+                            .child(
+                                label(
+                                    format!(
+                                        "{}   ·   {}",
+                                        draft.version,
+                                        path.file_name().unwrap_or_default().to_string_lossy()
+                                    ),
+                                    p.weak,
+                                    12.,
+                                )
+                                .w(px(508.))
+                                .whitespace_nowrap()
+                                .overflow_hidden(),
+                            )
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.raised))
+                            .on_click(cx.listener(move |v, _, _, cx| v.import(path.clone(), cx))),
+                    );
+                }
+                if drafts.invalid > 0 {
+                    body = body.child(label(
+                        format!("跳过 {} 份不完整的草稿。", drafts.invalid),
+                        p.warn,
+                        13.,
+                    ));
+                }
+                let root = drafts.root.clone();
+                foot = foot.child(self.btn(
+                    "refresh-drafts",
+                    "刷新",
+                    Kind::Normal,
+                    cx,
+                    move |v, _, cx| v.import(root.clone(), cx),
+                ));
+            }
+            Dialog::Tree => {
+                title = "文件树";
+                body = body.child(
+                    row()
+                        .gap_2()
+                        .child(self.btn(
+                            "unread",
+                            if self.only_unread {
+                                "✓ 仅未读"
+                            } else {
+                                "仅未读"
+                            },
+                            decision(self.only_unread),
+                            cx,
+                            |v, _, _| {
+                                v.only_unread = !v.only_unread;
+                                v.explorer.invalidate();
+                                v.nav = None;
+                                v.close_dialog();
+                            },
+                        ))
+                        .child(
+                            self.btn("mark-all", "批量标记", Kind::Normal, cx, |v, _, _| {
+                                let files = v.visible_ids();
+                                if !files.is_empty() {
+                                    v.dialog(Dialog::Mark(files));
+                                }
+                            }),
+                        )
+                        .child(self.btn(
+                            "rank",
+                            "按重要性筛选",
+                            Kind::Normal,
+                            cx,
+                            |v, _, _| v.dialog(Dialog::Rank),
+                        ))
+                        .child(self.btn(
+                            "toggle-left",
+                            if self.session().hidden {
+                                "显示功能点"
+                            } else {
+                                "隐藏功能点"
+                            },
+                            Kind::Normal,
+                            cx,
+                            |v, _, cx| {
+                                v.state().hidden = !v.session().hidden;
+                                v.close_dialog();
+                                v.persist(cx);
+                            },
+                        )),
+                );
+                if let Some(index) = &self.browse.catalog.workspace {
+                    body = body.child(label(
+                        format!(
+                            "工作区共 {} 个文件，跳过 {} 个无法索引的条目。",
+                            index.paths.len(),
+                            index.skipped
+                        ),
+                        p.weak,
+                        13.,
+                    ));
+                }
+                body = body.child(self.btn(
+                    "bind",
+                    "关联工作区…",
+                    Kind::Link,
+                    cx,
+                    |v, _, cx| v.bind_workspace(cx),
+                ));
+            }
             Dialog::Display => {
-                title = "显示";
+                title = "更多";
                 let s = self.session();
+                let draft = s.mode == Mode::Draft;
+                let mut actions = row()
+                    .gap_2()
+                    .child(self.btn(
+                        "undo",
+                        "撤销",
+                        if s.can_undo_in(self.scope()) {
+                            Kind::Normal
+                        } else {
+                            Kind::Disabled
+                        },
+                        cx,
+                        |v, _, cx| {
+                            v.close_dialog();
+                            v.undo(false, cx);
+                        },
+                    ))
+                    .when(draft, |el| {
+                        el.child(self.btn(
+                            "redo",
+                            "重做",
+                            if !self.scope().active() && s.can_redo() {
+                                Kind::Normal
+                            } else {
+                                Kind::Disabled
+                            },
+                            cx,
+                            |v, _, cx| {
+                                v.close_dialog();
+                                v.undo(true, cx);
+                            },
+                        ))
+                    })
+                    .when(!draft, |el| {
+                        el.child(self.btn(
+                            "edit-plan",
+                            "调整方案",
+                            Kind::Normal,
+                            cx,
+                            |v, w, cx| {
+                                v.switch(w, cx, Session::adjust);
+                                v.editing = true;
+                            },
+                        ))
+                    })
+                    .child(self.btn(
+                        "open",
+                        "打开其他草案",
+                        Kind::Normal,
+                        cx,
+                        |v, _, cx| {
+                            v.close_dialog();
+                            v.choose(cx);
+                        },
+                    ));
+                if !draft && s.mode == Mode::Flat && s.confirmed.is_some() {
+                    actions = actions.child(self.btn(
+                        "back-modules",
+                        "返回功能",
+                        Kind::Link,
+                        cx,
+                        |v, w, cx| v.switch(w, cx, Session::modules),
+                    ));
+                }
+                body = body.child(actions);
+                let bound = s.workspace.clone();
+                body = body.child(
+                    row()
+                        .gap_2()
+                        .child(
+                            label(
+                                bound.as_ref().and_then(|r| r.file_name()).map_or_else(
+                                    || "尚未关联工作区".to_string(),
+                                    |n| n.to_string_lossy().into_owned(),
+                                ),
+                                p.weak,
+                                13.,
+                            )
+                            .flex_1()
+                            .truncate(),
+                        )
+                        .when_some(bound, |el, root| {
+                            el.child(self.btn(
+                                "drafts",
+                                "工作区草稿",
+                                Kind::Quiet,
+                                cx,
+                                move |v, _, cx| v.import(root.clone(), cx),
+                            ))
+                            .child(self.btn(
+                                "unbind",
+                                "解除关联",
+                                Kind::Quiet,
+                                cx,
+                                |v, _, cx| v.set_workspace(None, cx),
+                            ))
+                        })
+                        .child(self.btn(
+                            "choose-workspace",
+                            "关联工作区…",
+                            Kind::Normal,
+                            cx,
+                            |v, _, cx| v.bind_workspace(cx),
+                        )),
+                );
                 let font = s.font;
                 let dark = s.dark;
                 body=body.child(strong("外观",p.weak,13.))
@@ -863,7 +1227,7 @@ impl Reader {
                     .child(row().gap_3().child(self.btn("smaller","−",Kind::Normal,cx,move|v,w,cx|v.style(font.saturating_sub(1).max(10),dark,w,cx)))
                         .child(label(format!("{font} px"),p.text,14.)).child(self.btn("larger","＋",Kind::Normal,cx,move|v,w,cx|v.style((font+1).min(24),dark,w,cx)))
                         .child(self.btn("default","重置",Kind::Quiet,cx,move|v,w,cx|v.style(13,dark,w,cx))))
-                    .child(label("⌘F 搜索   ·   ⌘Z 撤销   ·   Esc 返回概览\n方向键移动焦点，回车打开，树中按空格标记已读。",p.weak,13.).line_height(px(22.)));
+                    .child(label("⌘F 查找文件   ·   ⌘⇧F 搜索代码   ·   ⌘Z 撤销   ·   Esc 返回\n按住 ⌘ 预览，点击跳转。拖动对比分隔线，双击恢复等宽。",p.weak,13.).line_height(px(22.)));
             }
             Dialog::Rank => {
                 title = "按重要性筛选";

@@ -1,7 +1,6 @@
 """Bundle a built local binary. Writes only to project build output."""
 
 import hashlib
-import json
 import os
 import plistlib
 import shutil
@@ -59,8 +58,8 @@ with tempfile.TemporaryDirectory(prefix="bundle-", dir=base) as tmp:
         CFBundleDisplayName=name,
         CFBundleName=name,
         CFBundlePackageType="APPL",
-        CFBundleVersion="3",
-        CFBundleShortVersionString="0.3.0",
+        CFBundleVersion="4",
+        CFBundleShortVersionString="0.4.0",
         CFBundleInfoDictionaryVersion="6.0",
         LSMinimumSystemVersion="13.0",
         NSHighResolutionCapable=True,
@@ -68,30 +67,22 @@ with tempfile.TemporaryDirectory(prefix="bundle-", dir=base) as tmp:
         NSHumanReadableCopyright="ProUse · Includes RSCode by Artur Rok. See Resources for notices.",
     )
     if not probe:
-        # Only the deterministic, built-in example is included. Never copy a user package.
-        fixture = root / "examples/packages/demo"
+        # Generate a synthetic sample from fixed in-repository strings only.
+        # Pin both relative paths and content, including unchanged project files.
+        sys.path.insert(0, str(root / "tools"))
+        from samples import create_workspace
+
         demo = resources / "Example"
-        (demo / "blobs").mkdir(parents=True)
-        manifest = (fixture / "manifest.json").read_bytes()
-        if (
-            hashlib.sha256(manifest).hexdigest()
-            != "1a7fcb86f6b68cd79933901ef92cee446c154ecee9ccf7c67393c5a252051bfb"
-        ):
-            raise ValueError("Unrecognized fixture, rebuild the original synthetic demo")
-        payload = json.loads(manifest)
-        if payload["snapshotId"] != "s-6e567f1bc066c1760a4add5438e764b9aaa8712e29e94269f91c213ea70f9b3c":
-            raise ValueError("Built-in example fingerprint changed")
-        (demo / "manifest.json").write_bytes(manifest)
-        for entry in payload["files"]:
-            for field in ("beforeRef", "afterRef"):
-                ref = entry[field]
-                if ref:
-                    if len(ref) != 64 or not all(c in "0123456789abcdef" for c in ref):
-                        raise ValueError("Invalid example blob")
-                    data = (fixture / "blobs" / ref).read_bytes()
-                    if hashlib.sha256(data).hexdigest() != ref:
-                        raise ValueError("Corrupt fixture")
-                    (demo / "blobs" / ref).write_bytes(data)
+        create_workspace(demo)
+        digest = hashlib.sha256()
+        for entry in sorted(demo.rglob("*")):
+            if entry.is_symlink():
+                raise ValueError("Unexpected link in the built-in example")
+            if entry.is_file():
+                digest.update(entry.relative_to(demo).as_posix().encode() + b"\0")
+                digest.update(hashlib.sha256(entry.read_bytes()).digest())
+        if digest.hexdigest() != "940f3023fb4d9a08f0b51b8daf292fb14c40ea78d77a6a03984aa526798e724e":
+            raise ValueError("Built-in workspace fingerprint changed")
         info.update(
             CFBundleDocumentTypes=[
                 dict(
@@ -99,7 +90,13 @@ with tempfile.TemporaryDirectory(prefix="bundle-", dir=base) as tmp:
                     CFBundleTypeRole="Viewer",
                     LSHandlerRank="Alternate",
                     LSItemContentTypes=["public.json"],
-                )
+                ),
+                dict(
+                    CFBundleTypeName="ProUse Workspace",
+                    CFBundleTypeRole="Viewer",
+                    LSHandlerRank="Alternate",
+                    LSItemContentTypes=["public.folder"],
+                ),
             ]
         )
     if icon.is_file():
@@ -109,6 +106,14 @@ with tempfile.TemporaryDirectory(prefix="bundle-", dir=base) as tmp:
         shutil.copy2(root / "vendor" / "rscode-diff" / notice, resources / ("RSCode-" + notice))
     shutil.copy2(notices, resources / notices.name)
     (files / "Info.plist").write_bytes(plistlib.dumps(info))
+    # The bundle contains no user inputs. Keep a restrictive caller umask
+    # from making its synthetic example unreadable after a shared install.
+    staged.chmod(0o755)
+    for entry in staged.rglob("*"):
+        if entry.is_symlink():
+            raise ValueError("Unexpected link in .app")
+        is_program = entry == files / "MacOS" / executable
+        entry.chmod(0o755 if entry.is_dir() or is_program else 0o644)
     subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(staged)], check=True)
     subprocess.run(["codesign", "--verify", "--strict", str(staged)], check=True)
     if target.exists():

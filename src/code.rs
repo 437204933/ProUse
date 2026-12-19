@@ -1,10 +1,87 @@
 //! One immutable document pair. The code cells are styled labels, never editors.
-use crate::{compare::Comparison, ui::*};
+use crate::{
+    compare::{Comparison, Row},
+    navigation::{Link, Location, Origin, Source, token_at},
+    ui::*,
+};
 use gpui::{prelude::*, *};
 use std::{ops::Range, rc::Rc, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct Scrolled;
+pub struct SplitMoved(pub u16);
+#[derive(Clone, Debug)]
+pub enum Inspect {
+    Hover(Link, Point<Pixels>),
+    Follow(Link),
+    Open(Location),
+    Leave,
+}
+
+/// A single-source preview never needs a pair of alignment cells per line.
+/// Store only offsets plus the original UTF-8 data. Preparation is off-thread.
+pub struct SourceText {
+    content: String,
+    starts: Vec<u32>,
+    width: usize,
+}
+impl SourceText {
+    pub fn prepare(content: String) -> Self {
+        let mut offset = 0;
+        let mut width = 0;
+        let mut starts = Vec::new();
+        for s in content.split_terminator('\n') {
+            // Source previews are capped at 8 MiB. An all-newline document
+            // needs at most 32 MiB of offsets, below the history budget.
+            starts.push(offset as u32);
+            offset += s.len() + 1;
+            width = width.max(columns(s));
+        }
+        Self {
+            content,
+            starts,
+            width,
+        }
+    }
+    fn line(&self, n: usize) -> &str {
+        let start = self.starts[n - 1] as usize;
+        let end = self
+            .starts
+            .get(n)
+            .map_or(self.content.len(), |end| *end as usize - 1);
+        self.content[start..end]
+            .strip_suffix('\n')
+            .unwrap_or(&self.content[start..end])
+    }
+    fn len(&self) -> usize {
+        self.starts.len()
+    }
+    fn size(&self) -> usize {
+        self.content.len() + self.starts.capacity() * std::mem::size_of::<u32>()
+    }
+}
+// Each view owns immutable source rows. Cache a bounded window of byte
+// ranges for long, non-ASCII lines across paints, hovers and mouse motion.
+#[derive(Default)]
+struct ViewportSlices(
+    std::cell::RefCell<std::collections::HashMap<(usize, usize, usize), Range<usize>>>,
+);
+impl ViewportSlices {
+    fn get(&self, text: &str, side: usize, line: usize, start: usize) -> Range<usize> {
+        if start == 0 || text.len() < 4096 {
+            return column_slice(text, start);
+        }
+        let mut cache = self.0.borrow_mut();
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache
+            .entry((side, line, start))
+            .or_insert_with(|| column_slice(text, start))
+            .clone()
+    }
+}
+
 pub struct CodeView {
     pub diff: Rc<Comparison>,
     pub paths: [Option<String>; 2],
@@ -16,8 +93,18 @@ pub struct CodeView {
     pulse: Option<(usize, f32)>,
     dark: Option<bool>,
     motion: u64,
+    pub split: u16,
+    resizing: bool,
+    single: Option<Source>,
+    document: Option<Rc<SourceText>>,
+    slices: Rc<ViewportSlices>,
+    pointer: Option<(Link, Point<Pixels>)>,
+    link: Option<Link>,
+    highlight: Option<(usize, Range<usize>)>,
 }
 impl EventEmitter<Scrolled> for CodeView {}
+impl EventEmitter<SplitMoved> for CodeView {}
+impl EventEmitter<Inspect> for CodeView {}
 
 impl CodeView {
     pub fn new(
@@ -52,12 +139,127 @@ impl CodeView {
             pulse: None,
             dark,
             motion: 0,
+            split: 500,
+            resizing: false,
+            single: None,
+            document: None,
+            slices: Rc::default(),
+            pointer: None,
+            link: None,
+            highlight: None,
         };
         view.jump(anchor, target.is_some() || saved.is_none(), cx);
         view
     }
+    pub fn source(
+        data: SourceText,
+        location: &Location,
+        highlight: usize,
+        font: f32,
+        dark: Option<bool>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let line = location.line.clamp(1, data.len().max(1));
+        let mut view = Self::new(
+            Comparison::default(),
+            [None, Some(location.source.path.clone())],
+            None,
+            None,
+            font,
+            dark,
+            cx,
+        );
+        view.single = Some(location.source.clone());
+        view.max = data.width;
+        if data.len() != 0 {
+            let text = data.line(line);
+            let start = location.column;
+            let range =
+                if highlight > 0 && text.get(start..start.saturating_add(highlight)).is_some() {
+                    Some(start..start + highlight)
+                } else {
+                    token_at(text, start).map(|t| t.range)
+                };
+            if let Some(range) = range {
+                let offset = columns(&text[..range.start]);
+                if offset > 32 {
+                    view.column = offset.saturating_sub(12);
+                }
+                view.highlight = Some((line, range));
+            }
+        }
+        view.document = Some(Rc::new(data));
+        view.jump(line - 1, true, cx);
+        view
+    }
+    pub fn document_size(&self) -> usize {
+        self.document.as_ref().map_or(0, |file| file.size())
+    }
+    fn row_count(&self) -> usize {
+        self.document
+            .as_ref()
+            .map_or(self.diff.rows.len(), |doc| doc.len())
+    }
+    fn line(&self, side: usize, n: usize) -> &str {
+        self.document
+            .as_ref()
+            .map_or_else(|| self.diff.text[side][n - 1].as_str(), |f| f.line(n))
+    }
+    fn source_for(&self, side: usize) -> Option<Source> {
+        self.single.clone().or_else(|| {
+            Some(Source {
+                origin: Origin::at(side),
+                version: Origin::at(side),
+                path: self.paths[side].clone()?,
+            })
+        })
+    }
+    pub fn modifiers(&mut self, down: bool, cx: &mut Context<Self>) {
+        let next = if down { self.pointer.clone() } else { None };
+        if next.as_ref().map(|(link, _)| link) == self.link.as_ref() {
+            return;
+        }
+        self.link = next.as_ref().map(|(l, _)| l.clone());
+        match next {
+            Some((link, pos)) => cx.emit(Inspect::Hover(link, pos)),
+            None => cx.emit(Inspect::Leave),
+        }
+        cx.notify();
+    }
+    fn leave(&mut self, cx: &mut Context<Self>) {
+        self.pointer = None;
+        self.modifiers(false, cx);
+    }
+    pub fn dragging_split(&self) -> bool {
+        self.resizing
+    }
+    pub fn drag_split(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if e.pressed_button == Some(MouseButton::Left) {
+            self.resize(e.position.x, cx)
+        } else {
+            self.finish_resize(cx)
+        }
+    }
+    fn resize(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let bounds = self.scroll.0.borrow().base_handle.bounds();
+        let width = f32::from(bounds.size.width);
+        if width <= 1. {
+            return;
+        }
+        let min = (115. / width).clamp(0.15, 0.45);
+        let frac = (f32::from(x - bounds.origin.x) / width).clamp(min, 1. - min);
+        self.split = (frac * 1000.).round() as u16;
+        cx.notify()
+    }
+    fn finish_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing {
+            self.resizing = false;
+            cx.emit(SplitMoved(self.split));
+            cx.notify()
+        }
+    }
     fn height(&self) -> f32 {
-        self.font + 10.
+        self.font + 9.
     }
     pub fn top(&self) -> usize {
         let state = self.scroll.0.borrow();
@@ -67,15 +269,16 @@ impl CodeView {
         ((-f32::from(state.base_handle.offset().y) / self.height())
             .round()
             .max(0.) as usize)
-            .min(self.diff.rows.len().saturating_sub(1))
+            .min(self.row_count().saturating_sub(1))
     }
     fn page_size(&self) -> usize {
         (f32::from(self.scroll.0.borrow().base_handle.bounds().size.height) / self.height()).floor()
             as usize
     }
     fn jump(&mut self, row: usize, highlight: bool, cx: &mut Context<Self>) {
-        self.anchor = row.min(self.diff.rows.len().saturating_sub(1));
-        if self.diff.rows.is_empty() {
+        self.leave(cx);
+        self.anchor = row.min(self.row_count().saturating_sub(1));
+        if self.row_count() == 0 {
             return;
         }
         self.scroll.scroll_to_item_strict(
@@ -126,7 +329,7 @@ impl CodeView {
     pub fn page(&mut self, key: &str, cx: &mut Context<Self>) {
         let step = self.page_size().saturating_sub(2).max(1);
         let to = match key {
-            "end" => self.diff.rows.len().saturating_sub(1),
+            "end" => self.row_count().saturating_sub(1),
             "home" => 0,
             "pageup" => self.top().saturating_sub(step),
             _ => self.top() + step,
@@ -139,7 +342,8 @@ impl CodeView {
         self.dark = dark;
         self.jump(at, false, cx);
     }
-    fn horizontal(&mut self, steps: isize, cx: &mut Context<Self>) {
+    pub fn horizontal(&mut self, steps: isize, cx: &mut Context<Self>) {
+        self.leave(cx);
         self.column = self
             .column
             .saturating_add_signed(steps)
@@ -147,14 +351,15 @@ impl CodeView {
         cx.notify();
     }
     fn moved(&mut self, ev: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave(cx);
         let d = ev.delta.pixel_delta(px(self.height()));
         if d.x.abs() > d.y.abs() {
             self.horizontal((-f32::from(d.x) / 6.).round() as isize, cx);
         } else {
             cx.on_next_frame(window, |v, _, cx| {
                 let top = v.top();
-                v.anchor = if top + v.page_size() + 1 >= v.diff.rows.len() {
-                    v.diff.rows.len().saturating_sub(1)
+                v.anchor = if top + v.page_size() + 1 >= v.row_count() {
+                    v.row_count().saturating_sub(1)
                 } else {
                     top
                 };
@@ -257,10 +462,10 @@ fn styled(
     source: &str,
     marks: &[Range<usize>],
     side: usize,
-    start: usize,
+    range: Range<usize>,
     p: Palette,
+    hover: Option<&Range<usize>>,
 ) -> StyledText {
-    let range = column_slice(source, start);
     let left = range.start;
     let s = &source[range];
     let mut text = String::new();
@@ -313,6 +518,7 @@ fn styled(
             let next = marks
                 .iter()
                 .flat_map(|m| [m.start, m.end])
+                .chain(hover.into_iter().flat_map(|m| [m.start, m.end]))
                 .filter(|&x| x > pos + left && x < end + left)
                 .min()
                 .map_or(end, |x| x - left);
@@ -328,7 +534,18 @@ fn styled(
             runs.push((
                 a..text.len(),
                 HighlightStyle {
-                    color: Some(fg),
+                    color: Some(if hover.is_some_and(|m| m.contains(&(pos + left))) {
+                        p.accent
+                    } else {
+                        fg
+                    }),
+                    underline: hover.filter(|m| m.contains(&(pos + left))).map(|_| {
+                        UnderlineStyle {
+                            color: Some(p.accent),
+                            thickness: px(1.),
+                            wavy: false,
+                        }
+                    }),
                     background_color: active.then_some(inline),
                     ..Default::default()
                 },
@@ -340,90 +557,222 @@ fn styled(
     StyledText::new(text).with_highlights(runs)
 }
 
-fn code_row(
-    d: &Comparison,
-    i: usize,
-    p: Palette,
+// Map GPUI's shaped display bytes back to immutable source bytes, including
+// tabs, control pictures and horizontally sliced Unicode source.
+fn original_byte(line: &str, slice: Range<usize>, display: usize) -> Option<usize> {
+    let mut painted = 0;
+    for (i, c) in line[slice.clone()].char_indices() {
+        painted += match c {
+            '\t' => 4,
+            c if c.is_control() => 3,
+            c => c.len_utf8(),
+        };
+        if painted > display {
+            return Some(slice.start + i);
+        }
+    }
+    None
+}
+
+struct Paint {
+    slices: Rc<ViewportSlices>,
+    view: WeakEntity<CodeView>,
+    diff: Rc<Comparison>,
+    palette: Palette,
     font: f32,
     start: usize,
     flash: Option<(usize, f32)>,
-) -> Div {
-    let r = &d.rows[i];
-    let height = px(font + 10.);
-    row()
-        .w_full()
-        .h(height)
-        .font_family("Menlo")
-        .text_size(px(font))
-        .line_height(height)
-        .children((0..2).map(|side| {
-            let n = r.lines[side];
-            let changed = r.changed && n.is_some();
-            let tint = if side == 0 { p.danger } else { p.good };
-            let strength = flash
-                .filter(|(row, _)| *row == i)
-                .map_or(0., |(_, alpha)| alpha);
-            let base = if n.is_none() {
-                if p.dark { color(0x181c23) } else { p.panel }
-            } else if changed {
-                match (p.dark, side) {
-                    (true, 0) => color(0x2b181c),
-                    (true, _) => color(0x132a23),
-                    (false, 0) => color(0xfceeef),
-                    _ => color(0xeaf7f2),
+    ratio: f32,
+    single: bool,
+    document: Option<Rc<SourceText>>,
+    hover: Option<Link>,
+    highlight: Option<(usize, Range<usize>)>,
+}
+
+impl Paint {
+    fn cell(&self, i: usize, side: usize, n: usize) -> impl IntoElement {
+        let (text, mut marks) = if let Some(file) = &self.document {
+            (file.line(n), vec![])
+        } else {
+            (
+                self.diff.text[side][n - 1].as_str(),
+                self.diff.rows[i].spans[side].clone(),
+            )
+        };
+        if let Some((line, r)) = &self.highlight
+            && n == *line
+        {
+            marks.push(r.clone());
+        }
+        let hover = self
+            .hover
+            .as_ref()
+            .filter(|l| l.line == n && (self.single || l.source.origin.side() == Some(side)))
+            .map(|l| &l.token.range);
+        let slice = self.slices.get(text, side, n, self.start);
+        let label = styled(text, &marks, side, slice.clone(), self.palette, hover);
+        let layout = label.layout().clone();
+        let get = move |v: &CodeView, position: Point<Pixels>| -> Option<Link> {
+            let line = v.line(side, n);
+            let byte = original_byte(
+                line,
+                slice.clone(),
+                layout.index_for_position(position).ok()?,
+            )?;
+            Some(Link {
+                source: v.source_for(side)?,
+                line: n,
+                token: token_at(line, byte)?,
+            })
+        };
+        let click = get.clone();
+        let a = self.view.clone();
+        let b = self.view.clone();
+        let c = self.view.clone();
+        div()
+            .id(("source-line", i * 2 + side))
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .when(hover.is_some(), |el| el.cursor_pointer())
+            .child(label)
+            .on_mouse_move(move |e, _, cx| {
+                let _ = a.update(cx, |v, cx| {
+                    if v.resizing {
+                        return;
+                    }
+                    v.pointer = get(v, e.position).map(|l| (l, e.position));
+                    v.modifiers(e.modifiers.platform && e.pressed_button.is_none(), cx)
+                });
+            })
+            .on_hover(move |over, _, cx| {
+                if !over {
+                    let _ = b.update(cx, |v, cx| {
+                        if v.pointer.as_ref().is_some_and(|(l, _)| {
+                            l.line == n
+                                && (v.single.is_some() || l.source.origin.side() == Some(side))
+                        }) {
+                            v.leave(cx)
+                        }
+                    });
                 }
-            } else {
-                p.canvas
-            };
-            let focus = color(if p.dark { 0x3a2f18 } else { 0xfef3d6 });
-            let background = if strength > 0. {
-                base.blend(focus.opacity(strength))
-            } else {
-                base
-            };
-            row()
-                .flex_1()
-                .h_full()
-                .overflow_hidden()
-                .bg(background)
-                .when(side == 1, |s| s.border_l_1().border_color(p.line))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(59.))
-                        .when(side == 0, |line| {
-                            line.border_l(px(3.)).border_color(p.warn.opacity(strength))
-                        })
-                        .pr_2()
-                        .text_right()
-                        .text_size(px(font - 1.))
-                        .text_color(if changed { tint } else { p.faint })
-                        .child(n.map(|v| v.to_string()).unwrap_or_default()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(18.))
-                        .text_color(tint)
-                        .child(if !changed {
-                            ""
-                        } else if side == 0 {
-                            "−"
-                        } else {
-                            "+"
-                        }),
-                )
-                .when_some(n, |el, n| {
-                    el.child(
+            })
+            .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                if !e.modifiers.platform {
+                    return;
+                }
+                let _ = c.update(cx, |v, cx| {
+                    if let Some(link) = click(v, e.position) {
+                        v.pointer = None;
+                        v.link = None;
+                        cx.stop_propagation();
+                        cx.emit(Inspect::Follow(link));
+                        cx.notify();
+                    }
+                });
+            })
+    }
+
+    fn row(&self, i: usize) -> Div {
+        let single_row = Row {
+            lines: [None, Some(i + 1)],
+            ..Default::default()
+        };
+        let r = if self.single {
+            &single_row
+        } else {
+            &self.diff.rows[i]
+        };
+        let p = self.palette;
+        let height = px(self.font + 9.);
+        row()
+            .w_full()
+            .h(height)
+            .font_family("Menlo")
+            .text_size(px(self.font))
+            .line_height(height)
+            .children((usize::from(self.single)..2).map(|side| {
+                let n = r.lines[side];
+                let changed = r.changed && n.is_some();
+                let tint = if side == 0 { p.danger } else { p.good };
+                let strength = self
+                    .flash
+                    .filter(|(row, _)| *row == i)
+                    .map_or(0., |(_, a)| a);
+                let base = if n.is_none() {
+                    if p.dark { color(0x141127) } else { p.panel }
+                } else if changed {
+                    match (p.dark, side) {
+                        (true, 0) => color(0x301828),
+                        (true, _) => color(0x10282a),
+                        (false, 0) => color(0xfceeef),
+                        _ => color(0xeaf7f2),
+                    }
+                } else {
+                    p.canvas
+                };
+                let focus = color(if p.dark { 0x443420 } else { 0xfef3d6 });
+                let bg = if strength > 0. {
+                    base.blend(focus.opacity(strength))
+                } else {
+                    base
+                };
+                let width = if self.single {
+                    1.
+                } else if side == 0 {
+                    self.ratio
+                } else {
+                    1. - self.ratio
+                };
+                let view = self.view.clone();
+                row()
+                    .flex_none()
+                    .w(gpui::relative(width))
+                    .h_full()
+                    .overflow_hidden()
+                    .bg(bg)
+                    .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(styled(&d.text[side][n - 1], &r.spans[side], side, start, p)),
+                            .id(("number", i * 2 + side))
+                            .flex_none()
+                            .w(px(if self.single { 58. } else { 42. }))
+                            .pr_1()
+                            .text_right()
+                            .when(side == 0 || self.single, |el| {
+                                el.border_l(px(2.)).border_color(p.warn.opacity(strength))
+                            })
+                            .text_size(px(self.font - 1.))
+                            .text_color(if changed { tint } else { p.faint })
+                            .child(n.map(|v| v.to_string()).unwrap_or_default())
+                            .when_some(n.filter(|_| !self.single), |el, n| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.text_color(p.accent))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = view.update(cx, |v, cx| {
+                                            if let Some(s) = v.source_for(side) {
+                                                cx.emit(Inspect::Open(s.at(n, 0)))
+                                            }
+                                        });
+                                    })
+                            }),
                     )
-                })
-        }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(if self.single { 14. } else { 12. }))
+                            .text_color(tint)
+                            .child(if !changed {
+                                ""
+                            } else if side == 0 {
+                                "−"
+                            } else {
+                                "+"
+                            }),
+                    )
+                    .when_some(n, |el, n| el.child(self.cell(i, side, n)))
+            }))
+    }
 }
 
 impl Render for CodeView {
@@ -433,25 +782,34 @@ impl Render for CodeView {
             .map(Palette::new)
             .unwrap_or_else(|| Palette::system(window));
         let d = self.diff.clone();
-        let (start, pulse, font) = (self.column, self.pulse, self.font);
+        let single = self.single.is_some();
+        let width = f32::from(self.scroll.0.borrow().base_handle.bounds().size.width);
+        let minimum = if width > 1. {
+            (115. / width).clamp(0.15, 0.45)
+        } else {
+            0.15
+        };
+        let ratio = (self.split as f32 / 1000.).clamp(minimum, 1. - minimum);
         let header = row()
             .flex_none()
+            .h(px(31.))
             .bg(p.panel)
             .border_b_1()
             .border_color(p.line)
-            .h(px(35.))
             .children((0..2).map(|s| {
                 let name = self.paths[s].as_deref().unwrap_or(if s == 0 {
-                    "新增文件 · 无旧版"
+                    "无旧版"
                 } else {
-                    "文件已删除 · 无新版"
+                    "无新版"
                 });
+                let view = cx.entity().downgrade();
                 row()
-                    .flex_1()
+                    .id(("source-header", s))
+                    .flex_none()
+                    .w(gpui::relative(if s == 0 { ratio } else { 1. - ratio }))
                     .h_full()
+                    .px_2()
                     .gap_2()
-                    .px_3()
-                    .when(s == 1, |el| el.border_l_1().border_color(p.line))
                     .child(
                         strong(
                             if s == 0 { "旧" } else { "新" },
@@ -462,35 +820,64 @@ impl Render for CodeView {
                     )
                     .child(label(name.to_string(), p.weak, 12.).flex_1().truncate())
                     .when(self.paths[s].is_some(), |el| {
-                        el.child(
-                            label(
-                                format!(
-                                    "{} 行{}",
-                                    d.text[s].len(),
-                                    if !d.text[s].is_empty() && !d.final_lf[s] {
-                                        " · 末行无换行"
-                                    } else {
-                                        ""
-                                    }
-                                ),
-                                p.faint,
-                                11.,
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(p.raised))
+                            .child(
+                                label(
+                                    format!(
+                                        "{} 行{}",
+                                        d.text[s].len(),
+                                        if !d.text[s].is_empty() && !d.final_lf[s] {
+                                            " · 无末尾换行"
+                                        } else {
+                                            ""
+                                        }
+                                    ),
+                                    p.faint,
+                                    11.,
+                                )
+                                .flex_none(),
                             )
-                            .flex_none(),
-                        )
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    let top = v.top();
+                                    let n = v
+                                        .diff
+                                        .rows
+                                        .iter()
+                                        .skip(top)
+                                        .find_map(|r| r.lines[s])
+                                        .unwrap_or(1);
+                                    if let Some(source) = v.source_for(s) {
+                                        cx.emit(Inspect::Open(source.at(n, 0)))
+                                    }
+                                });
+                            })
                     })
             }));
-        let body = if d.rows.is_empty() {
+        let paint = Paint {
+            slices: self.slices.clone(),
+            view: cx.entity().downgrade(),
+            diff: d.clone(),
+            document: self.document.clone(),
+            palette: p,
+            font: self.font,
+            start: self.column,
+            flash: self.pulse,
+            ratio,
+            single,
+            hover: self.link.clone(),
+            highlight: self.highlight.clone(),
+        };
+        let body = if self.row_count() == 0 {
             row()
                 .flex_1()
                 .justify_center()
-                .child(label("空文件 · 两侧均无文本行", p.weak, 14.))
+                .child(label("空文件", p.weak, 14.))
                 .into_any_element()
         } else {
-            let list = uniform_list("comparison", d.rows.len(), move |range, _, _| {
-                range
-                    .map(|i| code_row(&d, i, p, font, start, pulse))
-                    .collect()
+            let list = uniform_list("comparison", self.row_count(), move |range, _, _| {
+                range.map(|i| paint.row(i)).collect()
             })
             .size_full()
             .track_scroll(self.scroll.clone());
@@ -502,86 +889,156 @@ impl Render for CodeView {
                 .child(list)
                 .into_any_element()
         };
-        let count = self.diff.changes.len();
-        let index = self.diff.changes.partition_point(|&i| i <= self.anchor);
-        let change = if count == 0 {
-            "内容一致".to_string()
-        } else {
-            format!("变更 {} / {}", index.max(1), count)
-        };
+        let mut surface = col()
+            .flex_1()
+            .relative()
+            .overflow_hidden()
+            .when(!single, |el| el.child(header))
+            .child(body);
+        if !single && self.row_count() > 0 {
+            let moving = self.resizing;
+            surface = surface.child(
+                div()
+                    .id("diff-sash")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(gpui::relative(ratio))
+                    .ml(px(-5.))
+                    .w(px(10.))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .flex()
+                    .justify_center()
+                    .occlude()
+                    .hover(move |s| s.bg(p.accent.opacity(0.16)))
+                    .child(
+                        div()
+                            .w(px(if moving { 2. } else { 1. }))
+                            .h_full()
+                            .bg(if moving { p.accent } else { p.line }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                            v.leave(cx);
+                            if e.click_count >= 2 {
+                                v.split = 500;
+                                v.resizing = false;
+                                cx.emit(SplitMoved(500));
+                            } else {
+                                v.resizing = true;
+                            }
+                            cx.stop_propagation();
+                            cx.notify()
+                        }),
+                    ),
+            );
+        }
         let mut footer = row()
             .flex_none()
-            .h(px(44.))
-            .gap_2()
             .px_3()
+            .gap_2()
+            .h(px(34.))
             .border_t_1()
-            .border_color(p.line)
-            .bg(p.canvas)
-            .child(label(change, p.weak, 12.))
-            .when(self.diff.simplified, |el| {
-                el.child(badge("粗略对齐 · 全文保留", p.warn))
-            })
-            .child(spacer());
-        if self.max > 12 {
-            for (id, title, steps) in [
-                ("col-start", "行首", isize::MIN),
-                ("col-left", "‹", -10),
-                ("col-right", "›", 10),
-                ("col-end", "行尾", isize::MAX),
-            ] {
-                let disabled = if steps < 0 {
-                    start == 0
-                } else {
-                    start >= self.max.saturating_sub(8)
-                };
-                footer = footer.child(button(
-                    id,
-                    title,
-                    if disabled {
-                        Kind::Disabled
-                    } else {
-                        Kind::Quiet
-                    },
-                    p,
-                    cx.listener(move |v, _, _, cx| v.horizontal(steps, cx)),
-                ));
-            }
-            if start > 0 {
-                footer = footer.child(label(format!("第 {} 列起", start + 1), p.weak, 11.));
+            .border_color(p.line);
+        if !single {
+            let count = d.changes.len();
+            let index = d.changes.partition_point(|&i| i <= self.anchor);
+            footer = footer
+                .child(
+                    label(
+                        if count == 0 {
+                            "内容一致".into()
+                        } else {
+                            format!("变更 {} / {}", index.max(1), count)
+                        },
+                        p.weak,
+                        12.,
+                    )
+                    .flex_none(),
+                )
+                .when(d.simplified, |s| s.child(badge("粗略对齐", p.warn)));
+            for (id, title, next) in [("previous", "↑", false), ("next", "↓", true)] {
+                let to = d.adjacent(self.anchor, next);
+                footer = footer.child(
+                    button(
+                        id,
+                        title,
+                        if to.is_none() {
+                            Kind::Disabled
+                        } else {
+                            Kind::Quiet
+                        },
+                        p,
+                        cx.listener(move |v, _, _, cx| {
+                            if let Some(i) = to {
+                                v.jump(i, true, cx)
+                            }
+                        }),
+                    )
+                    .h(px(23.)),
+                );
             }
         }
-        for (id, title, next) in [("previous", "↑ 上一处", false), ("next", "↓ 下一处", true)]
-        {
-            let to = self.diff.adjacent(self.anchor, next);
-            footer = footer.child(button(
-                id,
-                title,
-                if to.is_none() {
-                    Kind::Disabled
-                } else {
-                    Kind::Normal
-                },
-                p,
-                cx.listener(move |v, _, _, cx| {
-                    if let Some(i) = to {
-                        v.jump(i, true, cx);
-                    }
-                }),
-            ));
+        footer = footer.child(spacer());
+        if self.column > 0 {
+            footer = footer.child(
+                button(
+                    "col-start",
+                    format!("↤  回行首 · 列 {}", self.column + 1),
+                    Kind::Link,
+                    p,
+                    cx.listener(|v, _, _, cx| v.horizontal(isize::MIN, cx)),
+                )
+                .h(px(24.)),
+            );
+        } else {
+            footer = footer.child(label("⌘ 悬停预览 · 点击跳转", p.faint, 11.).truncate());
         }
         col()
             .size_full()
             .bg(p.canvas)
             .text_color(p.text)
-            .child(header)
-            .child(body)
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| v.finish_resize(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| v.finish_resize(cx)),
+            )
+            .child(surface)
             .child(footer)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{column_slice, columns};
+    use super::{column_slice, columns, original_byte};
+    #[test]
+    fn preview_offsets_match_snapshot_line_numbers_including_empty_lines() {
+        for input in ["", "\n", "\r\n", "\n\n\n", "🌟\n王\n\n", "a\r\n\t😁\nb"] {
+            let doc = super::SourceText::prepare(input.into());
+            assert_eq!(
+                (1..=doc.len()).map(|n| doc.line(n)).collect::<Vec<_>>(),
+                input.split_terminator('\n').collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn clicking_adjusts_for_display_tabs_and_unicode() {
+        let src = "净\tlet 用户 = 0";
+        assert_eq!(
+            original_byte(src, column_slice(src, 0), 11),
+            src.find("用户")
+        );
+        assert_eq!(
+            original_byte(src, column_slice(src, 1), 8),
+            src.find("用户")
+        );
+        assert_eq!(original_byte(src, column_slice(src, 0), 99), None);
+    }
     #[test]
     fn end_of_line_uses_whole_graphemes() {
         for symbol in ["e\u{301}", "👨‍👩‍👧‍👦", "🇨🇳", "a"] {

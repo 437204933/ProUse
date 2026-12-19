@@ -159,7 +159,10 @@ pub fn run() {
     Application::new().run(move |cx: &mut App| {
         gpui_component::init(cx);
         gpui_component::set_locale("zh-CN");
-        cx.bind_keys([KeyBinding::new("cmd-f", crate::Find, None)]);
+        cx.bind_keys([
+            KeyBinding::new("cmd-f", crate::Find, None),
+            KeyBinding::new("cmd-shift-f", crate::FindCode, None),
+        ]);
         let mut reader = None;
         let compact = cfg!(reader_test_frames) && std::env::var_os("READER_TEST_NARROW").is_some();
         let viewport = if compact {

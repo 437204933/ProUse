@@ -1,11 +1,5 @@
 use super::*;
 
-#[derive(Clone, PartialEq, Eq)]
-enum Node {
-    Group(String),
-    File(String, String),
-}
-
 fn truncate_path(path: &str, columns: usize) -> String {
     let count = path.chars().count();
     if count <= columns {
@@ -17,44 +11,6 @@ fn truncate_path(path: &str, columns: usize) -> String {
     )
 }
 impl Reader {
-    fn nodes(&self) -> Vec<Node> {
-        let mut nodes = vec![];
-        let s = self.session();
-        let visible = |id: &String, matched: bool| {
-            self.scope().includes(id)
-                && (!self.only_unread || !s.read_file_ids.contains(id))
-                && (matched || self.snap().file(id).is_some_and(|f| f.matches(&self.query)))
-        };
-        if s.mode == Mode::Flat {
-            for id in &self.snap().sorted {
-                if visible(id, false) {
-                    nodes.push(Node::File(FLAT.into(), id.clone()));
-                }
-            }
-            return nodes;
-        }
-        for g in &s.plan().modules {
-            if !self.importance.is_empty() && g.importance != self.importance {
-                continue;
-            }
-            let matched = !self.query.is_empty() && g.title.to_lowercase().contains(&self.query);
-            let files = g
-                .file_ids
-                .iter()
-                .filter(|id| visible(id, matched))
-                .collect::<Vec<_>>();
-            if files.is_empty() {
-                continue;
-            }
-            nodes.push(Node::Group(g.id.clone()));
-            if !s.collapsed.contains(&g.id) || !self.query.is_empty() {
-                for id in files {
-                    nodes.push(Node::File(g.id.clone(), id.clone()));
-                }
-            }
-        }
-        nodes
-    }
     pub(super) fn open_file(
         &mut self,
         module: &str,
@@ -79,6 +35,8 @@ impl Reader {
             self.toast("文件归属已变化，请返回概览", cx);
             return;
         }
+        self.browse.clear();
+        self.explorer.reveal(f.path().to_string());
         if self.session().key() == module
             && self.selection.file.as_deref() == Some(id)
             && let Pane::Code(view) = &self.pane
@@ -129,6 +87,8 @@ impl Reader {
                         }
                         let view =
                             cx.new(|cx| CodeView::new(diff, paths, saved, target, font, dark, cx));
+                        view.update(cx, |code, _| code.split = v.session().split);
+                        v.watch_code(&view, cx);
                         cx.subscribe(&view, move |v, _, _: &Scrolled, cx| {
                             if !v.selection.accepts(request) {
                                 return;
@@ -166,64 +126,24 @@ impl Reader {
         }
         self.state().toggle(&[id.to_owned()]);
         if self.only_unread {
-            self.nav = None; // The row at this index may now be a different file.
+            self.nav = None;
+            self.explorer.invalidate();
         }
         self.persist(cx);
         cx.notify();
     }
-    pub(super) fn ask_mark(&mut self, key: &str) {
-        let ids = self.session().mark_targets(self.snap(), key);
-        if !ids.is_empty() {
-            self.dialog(Dialog::Mark(ids));
-        }
-    }
     pub(super) fn reading_key(&mut self, key: &str, cx: &mut Context<Self>) {
-        if matches!(key, "end" | "home" | "pageup" | "pagedown")
+        if matches!(key, "home" | "end" | "pageup" | "pagedown")
             || key == "space" && self.nav.is_none()
         {
-            if let Pane::Code(view) = &self.pane {
+            if let Some(view) = self.active_code() {
                 view.update(cx, |v, cx| v.page(key, cx));
             }
             return;
         }
-        if self.session().hidden {
-            return;
-        }
-        let list = self.nodes();
-        if list.is_empty() {
-            self.nav = None;
-            return;
-        }
-        match key {
-            "down" | "up" => {
-                let next = self
-                    .nav
-                    .map(|n| {
-                        if key == "down" {
-                            n + 1
-                        } else {
-                            n.saturating_sub(1)
-                        }
-                    })
-                    .unwrap_or_default()
-                    .min(list.len() - 1);
-                self.nav = Some(next);
-                self.tree_handle.scroll_to_item(next);
-            }
-            "enter" | "space" => {
-                if let Some(node) = self.nav.and_then(|n| list.get(n)) {
-                    match (key, node) {
-                        ("enter", Node::Group(m)) => self.module(m, cx),
-                        ("enter", Node::File(m, f)) => self.open_file(m, f, None, cx),
-                        (_, Node::Group(m)) => self.ask_mark(m),
-                        (_, Node::File(_, f)) => self.toggle_one(f, cx),
-                    }
-                }
-            }
-            _ => (),
-        }
+        self.tree_key(key, cx);
     }
-    fn read_checkbox(
+    pub(super) fn read_checkbox(
         &self,
         id: impl Into<ElementId>,
         state: Mark,
@@ -232,14 +152,14 @@ impl Reader {
     ) -> Stateful<Div> {
         let p = self.p;
         let fill = match state {
-            Mark::None => p.canvas,
+            Mark::None => transparent_black(),
             Mark::Some => p.action,
             Mark::All => color(0x0e7c5c),
         };
         row()
             .id(id)
             .flex_none()
-            .size(px(28.))
+            .size(px(24.))
             .justify_center()
             .rounded_md()
             .cursor_pointer()
@@ -247,12 +167,12 @@ impl Reader {
             .child(
                 row()
                     .justify_center()
-                    .size(px(16.))
+                    .size(px(13.))
                     .rounded(px(4.))
                     .border_1()
                     .border_color(if state == Mark::None { p.faint } else { fill })
                     .bg(fill)
-                    .child(strong(state.symbol(), color(0xffffff), 13.).line_height(px(14.))),
+                    .child(strong(state.symbol(), color(0xffffff), 11.).line_height(px(14.))),
             )
             .on_click(cx.listener(move |v, _: &ClickEvent, w, cx| {
                 cx.stop_propagation();
@@ -263,479 +183,303 @@ impl Reader {
             }))
     }
 
-    fn read_tree(&self, list: &[Node], cx: &Context<Self>) -> Div {
+    fn features_sidebar(&self, width: f32, cx: &Context<Self>) -> Div {
         let p = self.p;
         let s = self.session();
         let flat = s.mode == Mode::Flat;
-        let coverage = s.plan().coverage_in(self.snap(), self.scope());
-        let width = if self.short {
-            s.sidebar.min(300)
-        } else {
-            s.sidebar
-        };
-        let mut tools = col()
-            .flex_none()
-            .gap_2()
-            .px_3()
-            .py_3()
-            .child(Input::new(&self.search))
-            .child(
-                row()
-                    .gap_1()
-                    .child(self.btn(
-                        "unread",
-                        if self.only_unread {
-                            "✓ 仅未读"
-                        } else {
-                            "仅未读"
-                        },
-                        if self.only_unread {
-                            Kind::On
-                        } else {
-                            Kind::Quiet
-                        },
-                        cx,
-                        |v, _, _| {
-                            v.only_unread = !v.only_unread;
-                            v.nav = None;
-                        },
-                    ))
-                    .when(!flat, |el| {
-                        el.child(self.btn(
-                            "rank",
-                            if self.importance.is_empty() {
-                                "全部重要性 ▾".into()
-                            } else {
-                                format!("{}重要性 ▾", rank(&self.importance))
-                            },
-                            if self.importance.is_empty() {
-                                Kind::Quiet
-                            } else {
-                                Kind::On
-                            },
-                            cx,
-                            |v, _, _| v.dialog(Dialog::Rank),
-                        ))
-                    })
-                    .when(flat, |el| {
-                        let (read, total) =
-                            self.scope().progress(&self.snap().sorted, &s.read_file_ids);
-                        let action = if read == total {
-                            "全部未读"
-                        } else {
-                            "全部已读"
-                        };
-                        el.child(
-                            self.btn("all", action, Kind::Quiet, cx, |v, _, _| v.ask_mark(FLAT)),
-                        )
-                    })
-                    .child(spacer())
-                    .child(self.btn("hide", "收起", Kind::Quiet, cx, |v, _, cx| {
-                        v.state().hidden = true;
-                        v.nav = None;
-                        v.persist(cx);
-                    })),
-            );
-        if !self.query.is_empty() || self.only_unread || !self.importance.is_empty() {
-            tools = tools.child(
-                row()
-                    .child(
-                        label(
-                            if self.scope().active() {
-                                "整组勾选包含被筛选的功能文件"
-                            } else {
-                                "勾选整组仍影响全部文件"
-                            },
-                            p.weak,
-                            11.,
-                        )
-                        .flex_1()
-                        .truncate(),
-                    )
-                    .child(
-                        self.btn("reset-filter", "清除", Kind::Link, cx, |v, w, cx| {
-                            v.clear_filter(w, cx)
-                        }),
-                    ),
-            );
-        }
-        let mut tree = col()
-            .id("reader-tree")
-            .flex_1()
-            .overflow_y_scroll()
-            .track_scroll(&self.tree_handle)
-            .p_1()
-            .gap_0p5();
-        if list.is_empty() {
-            tree = tree.child(label("当前筛选下没有文件", p.weak, 13.).p_4());
-        }
-        for (i, node) in list.iter().enumerate() {
-            let keyboard = self.nav == Some(i);
-            let selected = match node {
-                Node::Group(g) => self.selection.file.is_none() && s.selected == *g,
-                Node::File(g, f) => s.key() == g && self.selection.file.as_deref() == Some(f),
-            };
-            let base = row()
-                .flex_none()
-                .gap_1()
-                .rounded_md()
-                .px_1()
-                .border_1()
-                .border_color(if keyboard {
-                    p.accent
-                } else {
-                    color(0).opacity(0.)
-                })
-                .bg(if selected { p.accent_bg } else { p.panel })
-                .hover(move |s| s.bg(if selected { p.accent_bg } else { p.raised }));
-            match node {
-                Node::Group(g) => {
-                    let Some(m) = s.plan().group(g) else {
-                        continue;
-                    };
-                    let (a, b, c) = (g.clone(), g.clone(), g.clone());
-                    let (n, total) = self.scope().progress(&m.file_ids, &s.read_file_ids);
-                    let mark = Mark::of_counts(n, total);
-                    tree = tree.child(
-                        base.h(px(42.))
-                            .child(self.btn(
-                                ("expand", i),
-                                if s.collapsed.contains(g) && self.query.is_empty() {
-                                    "▸"
-                                } else {
-                                    "▾"
-                                },
-                                Kind::Quiet,
-                                cx,
-                                move |v, _, cx| {
-                                    if !v.state().collapsed.remove(&a) {
-                                        v.state().collapsed.insert(a.clone());
-                                    }
-                                    v.nav = None;
-                                    v.persist(cx);
-                                },
-                            ))
-                            .child(
-                                self.read_checkbox(("group-mark", i), mark, cx, move |v, _| {
-                                    v.ask_mark(&b)
-                                }),
-                            )
-                            .child(
-                                row()
-                                    .id(("open-group", i))
-                                    .h_full()
-                                    .flex_1()
-                                    .gap_1()
-                                    .cursor_pointer()
-                                    .child(
-                                        strong(
-                                            m.title.clone(),
-                                            if selected { p.accent } else { p.text },
-                                            13.,
-                                        )
-                                        .flex_1()
-                                        .truncate(),
-                                    )
-                                    .child(
-                                        label(
-                                            rank(&m.importance),
-                                            match m.importance.as_str() {
-                                                "high" => p.danger,
-                                                "low" => p.good,
-                                                _ => p.warn,
-                                            },
-                                            11.,
-                                        )
-                                        .flex_none(),
-                                    )
-                                    .child(label(format!("{n}/{total}"), p.weak, 12.).flex_none())
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.focus.focus(w);
-                                        v.module(&c, cx);
-                                        cx.notify();
-                                    })),
-                            ),
-                    );
-                }
-                Node::File(g, f) => {
-                    let (a, b, c) = (g.clone(), f.clone(), f.clone());
-                    let Some(file) = self.snap().file(f) else {
-                        continue;
-                    };
-                    let read = s.read_file_ids.contains(f);
-                    let shared = !flat && coverage.is_shared(f);
-                    let path = file.path();
-                    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-                    let path_hint = if parent.is_empty() {
-                        String::new()
-                    } else {
-                        truncate_path(parent, (width as usize / 8).saturating_sub(9))
-                    };
-                    tree = tree.child(
-                        base.pl(px(if flat { 4. } else { 24. }))
-                            .h(px(if parent.is_empty() { 34. } else { 49. }))
-                            .child(self.read_checkbox(
-                                ("mark", i),
-                                if read { Mark::All } else { Mark::None },
-                                cx,
-                                move |v, cx| v.toggle_one(&c, cx),
-                            ))
-                            .child(
-                                row()
-                                    .id(("open-file", i))
-                                    .flex_1()
-                                    .h_full()
-                                    .gap_1()
-                                    .cursor_pointer()
-                                    .child(
-                                        col()
-                                            .flex_1()
-                                            .child(
-                                                label(
-                                                    name.to_string(),
-                                                    if selected {
-                                                        p.accent
-                                                    } else if read {
-                                                        p.weak
-                                                    } else {
-                                                        p.text
-                                                    },
-                                                    13.,
-                                                )
-                                                .truncate(),
-                                            )
-                                            .when(!parent.is_empty(), |d| {
-                                                d.child(label(path_hint, p.faint, 11.).truncate())
-                                            }),
-                                    )
-                                    .when(shared, |d| d.child(badge("共享", p.shared)))
-                                    .on_click(cx.listener(move |v, _, w, cx| {
-                                        v.focus.focus(w);
-                                        v.open_file(&a, &b, None, cx);
-                                    })),
-                            ),
-                    );
-                }
-            }
-        }
-        col()
-            .w(px(width as f32))
+        let list = features(s.plan(), self.scope());
+        let mut bar = col()
             .flex_none()
             .h_full()
+            .w(px(width))
             .bg(p.panel)
-            .child(tools)
-            .child(tree)
+            .overflow_hidden()
+            .child(
+                row()
+                    .pl_3()
+                    .pr_2()
+                    .flex_none()
+                    .h(px(40.))
+                    .child(strong("功能点", p.weak, 12.))
+                    .child(spacer())
+                    .when(!self.importance.is_empty(), |el| {
+                        el.child(self.btn(
+                            "reset-rank",
+                            format!("{}  ×", rank(&self.importance)),
+                            Kind::Link,
+                            cx,
+                            |v, _, _| v.importance.clear(),
+                        ))
+                    }),
+            )
+            .child(
+                row()
+                    .id("all-files")
+                    .mx_2()
+                    .px_2()
+                    .gap_2()
+                    .flex_none()
+                    .h(px(34.))
+                    .rounded_md()
+                    .when(flat, |e| e.bg(p.accent_bg))
+                    .when(!flat, |e| e.hover(move |s| s.bg(p.raised)))
+                    .cursor_pointer()
+                    .child(strong(
+                        "全部文件",
+                        if flat { p.accent } else { p.text },
+                        14.,
+                    ))
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.focus.focus(w);
+                        v.switch(w, cx, Session::flat);
+                        cx.notify();
+                    })),
+            )
+            .child(div().h(px(1.)).bg(p.line).mx_3().my_2().flex_none());
+        if s.confirmed.is_none() {
+            return bar.child(self.btn(
+                "to-plan",
+                "返回方案预览",
+                Kind::Link,
+                cx,
+                |v, w, cx| v.switch(w, cx, Session::adjust),
+            ));
+        }
+        let mut col = col()
+            .flex_1()
+            .id("feature-list")
+            .overflow_y_scroll()
+            .px_2()
+            .gap_1();
+        for (i, feature) in list.iter().enumerate() {
+            if !self.importance.is_empty()
+                && !feature
+                    .groups(s.plan())
+                    .any(|m| m.importance == self.importance)
+            {
+                continue;
+            }
+            let Some(first) = feature.groups(s.plan()).next() else {
+                continue;
+            };
+            let key = first.id.clone();
+            let active = !flat && feature.contains(s.plan(), s.key());
+            let (n, total) = self.scope().progress(&feature.files, &s.read_file_ids);
+            let state = Mark::of_counts(n, total);
+            let ids = feature.files.clone();
+            col = col.child(
+                col_item(i, p, active)
+                    .child(
+                        strong(
+                            feature.title.clone(),
+                            if active { p.accent } else { p.text },
+                            14.,
+                        )
+                        .line_height(px(20.)),
+                    )
+                    .child(
+                        row()
+                            .gap_1()
+                            .mt(px(2.))
+                            .child(
+                                self.read_checkbox(("mark-group", i), state, cx, move |v, _| {
+                                    v.dialog(Dialog::Mark(ids.clone()))
+                                }),
+                            )
+                            .child(label(
+                                format!("{n} / {total}"),
+                                if state == Mark::All { p.good } else { p.weak },
+                                12.,
+                            )),
+                    )
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        v.focus.focus(w);
+                        let rank = std::mem::take(&mut v.importance);
+                        if v.session().mode == Mode::Flat {
+                            v.switch(w, cx, Session::modules);
+                        }
+                        v.clear_filter(w, cx);
+                        v.importance = rank;
+                        v.module(&key, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        bar = bar.child(col);
+        bar
     }
-
-    fn overview(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn all_filtered(&self) -> bool {
+        self.scope().active() && self.scope().count() == self.snap().sorted.len()
+    }
+    fn overview(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
         let s = self.session();
-        if s.mode == Mode::Flat || s.current().is_none() {
-            return col()
-                .items_center()
-                .justify_center()
-                .size_full()
-                .gap_3()
-                .child(logo(76.))
-                .child(strong("选择一个文件开始阅读", p.text, 20.))
+        let inner = col()
+            .w_full()
+            .max_w(px(748.))
+            .flex_none()
+            .p(px(if self.short { 18. } else { 30. }))
+            .gap_3();
+        if self.all_filtered() {
+            return inner
+                .child(strong("没有功能文件", p.text, 21.))
                 .child(label(
-                    "只显示当前文件的完整差异。勾选后才计为已读。",
+                    "这次改动仅包含测试或文档，已读状态保持不变。",
                     p.weak,
                     14.,
                 ))
-                .into_any_element();
+                .child(row().child(self.btn(
+                    "show-all",
+                    format!("查看全部 {} 个文件", self.scope().count()),
+                    Kind::Primary,
+                    cx,
+                    |v, _, cx| v.toggle_scope(cx),
+                )));
         }
-        let m = s.current().unwrap();
-        let coverage = s.plan().coverage_in(self.snap(), self.scope());
-        let (n, total) = self.scope().progress(&m.file_ids, &s.read_file_ids);
-        let key = m.id.clone();
-        let mut body = col()
-            .flex_none()
-            .w_full()
-            .max_w(px(720.))
-            .gap_4()
-            .child(
-                row()
-                    .flex_none()
-                    .gap_2()
-                    .child(strong(m.title.clone(), p.text, 24.).truncate())
-                    .child(level(p, &m.importance))
-                    .when(m.missing(), |el| el.child(badge("待补充", p.warn)))
-                    .child(spacer())
-                    .child(label(format!("已读 {n} / {total}"), p.weak, 12.).flex_none())
-                    .child(self.btn(
-                        "whole",
-                        if n == total {
-                            "整组未读"
-                        } else {
-                            "整组已读"
-                        },
-                        Kind::Normal,
-                        cx,
-                        move |v, _, _| v.ask_mark(&key),
-                    )),
-            )
-            .child(
-                label(
-                    if m.purpose.is_empty() {
-                        "待补充目的".into()
-                    } else {
-                        m.purpose.clone()
-                    },
-                    p.text,
-                    16.,
-                )
-                .line_height(px(25.))
-                .flex_none(),
-            )
-            .child(
-                row()
-                    .flex_none()
-                    .gap_3()
-                    .bg(p.panel)
-                    .rounded_lg()
-                    .px_4()
-                    .py_3()
-                    .child(strong("重要原因", p.weak, 13.).flex_none())
-                    .child(
-                        label(
-                            if m.reason.is_empty() {
-                                "待补充".into()
-                            } else {
-                                m.reason.clone()
-                            },
-                            p.text,
-                            14.,
-                        )
-                        .line_height(px(21.))
-                        .flex_1(),
-                    ),
-            )
-            .child(strong("建议先核查", p.text, 16.).flex_none());
-        let focus = m.focus.iter().filter(|q| self.scope().includes(&q.file_id));
-        if focus.clone().next().is_none() {
-            let hint = if m.focus.is_empty() {
-                "核查点待补充，可直接从文件树阅读。"
-            } else {
-                "本组核查点均在测试或文档中，可从文件树阅读功能改动。"
-            };
-            body = body.child(label(hint, p.weak, 14.));
-        }
-        for (i, q) in focus.enumerate() {
-            let (g, id) = (m.id.clone(), q.file_id.clone());
-            let Some(f) = self.snap().file(&id) else {
-                continue;
-            };
-            let target = q.target();
-            let stripe = if target.is_none() { p.warn } else { p.accent };
-            let name = truncate_path(f.path(), if self.short { 44 } else { 70 });
-            body = body.child(
-                row()
-                    .flex_none()
-                    .items_start()
-                    .gap_3()
-                    .bg(p.panel)
-                    .rounded_md()
-                    .border_l(px(3.))
-                    .border_color(stripe)
-                    .px_3()
-                    .py_2()
-                    .child(badge(format!("{:02}", i + 1), stripe))
-                    .child(
-                        col()
-                            .flex_1()
-                            .gap_1()
-                            .child(strong(q.question.clone(), p.text, 15.).line_height(px(23.)))
-                            .child(label(q.rationale.clone(), p.weak, 13.).line_height(px(20.)))
-                            .child(
-                                row()
-                                    .when_some(target, |el, _| {
-                                        el.child(self.btn(
-                                            ("go", i),
-                                            format!("打开 {name} · {}  ↗", q.location()),
-                                            Kind::Link,
-                                            cx,
-                                            move |v, _, cx| v.open_file(&g, &id, target, cx),
-                                        ))
-                                    })
-                                    .when(target.is_none(), |el| {
-                                        el.child(label(format!("{name} · 定位待补充"), p.warn, 13.))
-                                    }),
-                            ),
-                    ),
-            );
-        }
-        let mut details = col()
-            .flex_none()
-            .gap_2()
-            .pt_4()
-            .border_t_1()
-            .border_color(p.line)
-            .child(strong("阅读范围", p.text, 15.))
-            .child(
-                label(
-                    if m.scope.is_empty() {
-                        "待补充".into()
-                    } else {
-                        m.scope.clone()
-                    },
-                    p.weak,
-                    14.,
-                )
-                .line_height(px(22.)),
-            );
-        for id in &m.file_ids {
-            if !coverage.is_shared(id) {
-                continue;
-            }
-            let others = coverage.owners[id]
-                .iter()
-                .filter(|k| **k != m.id)
-                .filter_map(|k| s.plan().group(k))
-                .map(|g| g.title.as_str())
-                .collect::<Vec<_>>()
-                .join("、");
-            let why = m.shared_reasons.get(id).map_or("待补充", String::as_str);
-            if let Some(f) = self.snap().file(id) {
-                details = details.child(
+        let Some(feature) = self.active_feature() else {
+            return inner
+                .child(strong("全部文件", p.text, 23.))
+                .child(
                     label(
-                        format!("共享  {}  ·  {others}  ·  {why}", f.path()),
-                        p.shared,
-                        13.,
+                        if self.browse.catalog.workspace.is_some() {
+                            "从右侧打开文件。改动文件可对比新旧版本，其他文件直接预览工作区源码。"
+                        } else {
+                            "从右侧选择改动文件，或关联项目查看完整工作区。"
+                        },
+                        p.weak,
+                        14.,
                     )
-                    .line_height(px(21.)),
+                    .line_height(px(23.)),
+                )
+                .when(self.session().workspace.is_none(), |el| {
+                    el.child(row().child(self.btn(
+                        "connect-all",
+                        "关联工作区",
+                        Kind::Link,
+                        cx,
+                        |v, _, cx| v.bind_workspace(cx),
+                    )))
+                });
+        };
+        let mut content = inner
+            .child(strong(feature.title.clone(), p.text, 23.).line_height(px(32.)))
+            .when(!feature.summary.is_empty(), |el| {
+                el.child(label(feature.summary.clone(), p.weak, 14.).line_height(px(23.)))
+            });
+        let mut checks = col().flex_none().mt_2();
+        let mut number: usize = 0;
+        let mut related = Ids::new();
+        for m in feature.groups(s.plan()) {
+            let hints = m
+                .focus
+                .iter()
+                .filter(|q| self.scope().includes(&q.file_id))
+                .collect::<Vec<_>>();
+            if feature.members.len() > 1 && !hints.is_empty() {
+                checks = checks.child(strong(m.title.clone(), p.weak, 13.).mt_3().mb_1());
+            }
+            for q in hints {
+                let key = m.id.clone();
+                let hint = q.clone();
+                let ids: Vec<_> = std::iter::once(&q.file_id)
+                    .chain(&q.related_file_ids)
+                    .filter(|id| self.scope().includes(id))
+                    .cloned()
+                    .collect();
+                related.extend(ids.iter().cloned());
+                let done = Mark::of(&ids, &s.read_file_ids) == Mark::All;
+                number += 1;
+                let note = q.rationale.trim().to_string();
+                checks = checks.child(
+                    row()
+                        .id(("check", number))
+                        .flex_none()
+                        .w_full()
+                        .gap_3()
+                        .py_3()
+                        .px_2()
+                        .rounded_md()
+                        .hover(move |s| s.bg(p.panel))
+                        .cursor_pointer()
+                        .child(
+                            strong(
+                                if done {
+                                    "✓".into()
+                                } else {
+                                    format!("{number:02}")
+                                },
+                                if done { p.good } else { p.accent },
+                                12.,
+                            )
+                            .w(px(20.))
+                            .flex_none(),
+                        )
+                        .child(
+                            col()
+                                .flex_1()
+                                .gap_1()
+                                .child(strong(q.question.clone(), p.text, 14.).line_height(px(21.)))
+                                .when(!note.is_empty(), |el| {
+                                    el.child(label(note, p.weak, 13.).line_height(px(20.)))
+                                }),
+                        )
+                        .child(
+                            label(
+                                if ids.len() > 1 {
+                                    format!("{} 个文件  ›", ids.len())
+                                } else {
+                                    "›".into()
+                                },
+                                p.faint,
+                                13.,
+                            )
+                            .flex_none(),
+                        )
+                        .on_click(cx.listener(move |v, _, w, cx| {
+                            v.focus.focus(w);
+                            v.only_unread = false;
+                            v.clear_path(w, cx);
+                            v.explorer.reset();
+                            v.explorer.expand_check();
+                            v.explorer.checkpoint = Some((key.clone(), hint.clone()));
+                            v.open_file(&key, &hint.file_id, hint.target(), cx);
+                        })),
                 );
             }
         }
-        for src in s
-            .plan()
-            .sources
-            .iter()
-            .filter(|src| m.source_ids.contains(&src.id))
-        {
-            details = details.child(label(
-                format!("{}  ·  {}  ·  {}", src.status, src.label, src.locator),
+        if number > 0 {
+            content = content
+                .child(
+                    row()
+                        .mt_3()
+                        .gap_2()
+                        .child(strong("检查点", p.text, 16.))
+                        .child(label(number.to_string(), p.weak, 13.)),
+                )
+                .child(checks);
+        }
+        let extra = feature.files.len().saturating_sub(related.len());
+        if extra > 0 {
+            content = content.child(label(
+                if number > 0 {
+                    format!("还有 {extra} 个改动文件可从右侧打开。")
+                } else {
+                    "从右侧选择文件开始对比。".into()
+                },
                 p.weak,
-                12.,
+                13.,
             ));
         }
-        col()
-            .id("overview")
-            .size_full()
-            .items_center()
-            .overflow_y_scroll()
-            .track_scroll(&self.detail_handle)
-            .p(px(if self.short { 22. } else { 30. }))
-            .child(body.child(details).child(row().flex_none().child(self.btn(
-                "sources",
-                "查看依据",
-                Kind::Normal,
-                cx,
-                |v, _, _| v.dialog(Dialog::Sources),
-            ))))
-            .into_any_element()
+        col().flex_1().child(
+            col()
+                .flex_1()
+                .items_center()
+                .id("overview-detail")
+                .track_scroll(&self.detail_handle)
+                .overflow_y_scroll()
+                .child(content),
+        )
     }
-
     fn file_panel(&self, id: &str, cx: &Context<Self>) -> Div {
         let p = self.p;
         let s = self.session();
@@ -747,130 +491,67 @@ impl Reader {
         } else {
             f.path().to_string()
         };
-        let flat = s.mode == Mode::Flat;
-        let group = (!flat).then(|| s.current()).flatten();
+        let key = s.key().to_string();
+        let path_hint = format!("{paths}  ·  点击复制");
         let read = s.read_file_ids.contains(id);
-        let (a, b) = (id.to_owned(), id.to_owned());
-        let (path, key) = (paths.clone(), s.key().to_owned());
-        let mut bar = row()
+        let (a, b) = (id.to_string(), id.to_string());
+        let top = row()
             .flex_none()
+            .h(px(42.))
+            .px_2()
             .gap_2()
-            .child(self.btn(
-                "overview",
-                if flat {
-                    "‹ 文件列表"
-                } else {
-                    "‹ 返回概览"
-                },
-                Kind::Quiet,
-                cx,
-                |v, _, cx| {
-                    v.reset_pane(cx);
-                    v.persist(cx);
-                },
-            ))
-            .when_some(group, |el, m| el.child(level(p, &m.importance)))
+            .border_b_1()
+            .border_color(p.line)
+            .child(self.btn("overview", "‹ 概览", Kind::Quiet, cx, |v, _, cx| {
+                v.reset_pane(cx);
+                v.explorer.reset();
+                v.nav = None;
+                v.persist(cx);
+            }))
             .child(
                 strong(
-                    format!(
-                        "{}  /  {}",
-                        group.map_or(
-                            if self.scope().active() {
-                                "功能文件"
-                            } else {
-                                "全部文件"
-                            },
-                            |m| &m.title
-                        ),
-                        truncate_path(&paths, 65)
-                    ),
+                    truncate_path(&paths, if self.short { 26 } else { 54 }),
                     p.text,
-                    14.,
+                    13.,
                 )
                 .flex_1()
-                .truncate(),
+                .truncate()
+                .id("copy-path")
+                .cursor_pointer()
+                .tooltip(move |w, cx| {
+                    gpui_component::tooltip::Tooltip::new(path_hint.clone()).build(w, cx)
+                })
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(paths.clone()));
+                    v.toast("已复制完整相对路径", cx);
+                })),
             )
             .child(badge(f.status(), p.weak))
             .child(self.btn(
-                "copy-path",
-                "复制路径",
-                Kind::Quiet,
-                cx,
-                move |v, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                    v.toast("已复制完整相对路径", cx);
-                },
-            ))
-            .child(self.btn(
                 "read",
-                if read {
-                    "✓ 已读"
-                } else {
-                    "□ 标记已读"
-                },
-                if read { Kind::On } else { Kind::Normal },
+                if read { "✓ 已读" } else { "标为已读" },
+                if read { Kind::On } else { Kind::Quiet },
                 cx,
                 move |v, _, cx| v.toggle_one(&a, cx),
             ));
-        if self.short {
-            bar = bar.gap_1();
-        }
-        let mut top = col()
-            .px_3()
-            .py_2()
-            .gap_1()
-            .flex_none()
-            .border_b_1()
-            .border_color(p.line)
-            .child(bar);
-        if let Some(m) = group {
-            let mut notes = col()
-                .id("file-focus")
-                .max_h(px(118.))
-                .overflow_y_scroll()
-                .gap_1();
-            let mut any = false;
-            for (i, h) in m.focus.iter().enumerate().filter(|(_, h)| h.file_id == id) {
-                any = true;
-                let (g, refid, pos) = (m.id.clone(), h.file_id.clone(), h.target());
-                notes = notes.child(
-                    row()
-                        .flex_none()
-                        .gap_2()
-                        .child(self.btn(
-                            ("focus-link", i),
-                            h.location(),
-                            if pos.is_some() {
-                                Kind::On
-                            } else {
-                                Kind::Disabled
-                            },
-                            cx,
-                            move |v, _, cx| v.open_file(&g, &refid, pos, cx),
-                        ))
-                        .child(
-                            label(h.question.clone(), p.text, 13.)
-                                .line_height(px(20.))
-                                .flex_1(),
-                        ),
-                );
-            }
-            if !any {
-                notes = notes.child(
-                    label(
-                        m.shared_reasons
-                            .get(id)
-                            .cloned()
-                            .unwrap_or_else(|| "本文件核查点待补充".into()),
-                        p.weak,
-                        13.,
-                    )
-                    .px_2(),
-                );
-            }
-            top = top.child(notes);
-        }
         let mut panel = col().flex_1().child(top);
+        if let Some((_, q)) = &self.explorer.checkpoint {
+            panel = panel.child(
+                row().px_3().py_2().flex_none().child(
+                    label(q.question.clone(), p.weak, 13.)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .id("checkpoint-label")
+                        .tooltip({
+                            let text = q.question.clone();
+                            move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(text.clone()).build(w, cx)
+                            }
+                        }),
+                ),
+            );
+        }
         match &self.pane {
             Pane::Overview => panel,
             Pane::Loading => panel.child(row().flex_1().justify_center().child(label(
@@ -967,83 +648,38 @@ impl Reader {
             }
         }
     }
-    pub(super) fn reading(&self, cx: &Context<Self>) -> Div {
-        let nodes = self.nodes();
-        let p = self.p;
-        let s = self.session();
-        let hidden = s.hidden;
-        let filtered = self
-            .selection
-            .file
-            .as_ref()
-            .is_some_and(|id| !nodes.contains(&Node::File(s.key().into(), id.clone())));
-        let mut body = col().flex_1().h_full().overflow_hidden();
-        if hidden || filtered {
-            body = body.child(
-                row()
-                    .flex_none()
-                    .px_3()
-                    .py_1()
-                    .bg(p.panel)
-                    .gap_3()
-                    .when(hidden, |el| {
-                        el.child(self.btn(
-                            "show-tree",
-                            "显示导航",
-                            Kind::Normal,
-                            cx,
-                            |v, _, cx| {
-                                v.state().hidden = false;
-                                v.persist(cx);
-                            },
-                        ))
-                    })
-                    .when(filtered, |el| {
-                        el.child(label("当前文件在列表中不可见", p.weak, 13.))
-                            .child(self.btn(
-                                "show-file",
-                                "显示当前文件",
-                                Kind::Link,
-                                cx,
-                                |v, w, cx| {
-                                    v.clear_filter(w, cx);
-                                    v.state().hidden = false;
-                                    let id = v.session().selected.clone();
-                                    v.state().collapsed.remove(&id);
-                                    v.persist(cx);
-                                },
-                            ))
-                    }),
-            );
-        }
-        if let Some(id) = &self.selection.file {
-            body = body.child(self.file_panel(id, cx));
-        } else {
-            body = body.child(self.overview(cx));
-        }
+    pub(super) fn reading(&mut self, w: &Window, cx: &Context<Self>) -> Div {
+        self.prepare_tree();
+        let width = f32::from(w.viewport_size().width);
+        let content = self.browse_panel(cx).unwrap_or_else(|| {
+            if let Some(id) = &self.selection.file {
+                self.file_panel(id, cx)
+            } else {
+                self.overview(cx)
+            }
+        });
         row()
             .flex_1()
             .min_h_0()
             .items_start()
-            .when(!hidden, |el| {
-                el.child(self.read_tree(&nodes, cx)).child(
-                    div()
-                        .id("sash")
-                        .flex_none()
-                        .w(px(5.))
-                        .h_full()
-                        .cursor(CursorStyle::ResizeLeftRight)
-                        .border_l_1()
-                        .border_color(p.line)
-                        .hover(move |s| s.bg(p.accent_bg))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|v, _, _, _| {
-                                v.dragging = true;
-                            }),
-                        ),
-                )
+            .when(!self.session().hidden, |el| {
+                el.child(self.features_sidebar(self.sidebar_width(width), cx))
+                    .child(self.sash(false, cx))
             })
-            .child(body)
+            .child(col().flex_1().h_full().overflow_hidden().child(content))
+            .child(self.sash(true, cx))
+            .child(self.explorer(self.explorer_width(width), cx))
     }
+}
+fn col_item(i: usize, p: Palette, active: bool) -> Stateful<Div> {
+    col()
+        .id(("feature", i))
+        .flex_none()
+        .rounded_md()
+        .px_2()
+        .pt_2()
+        .pb_1()
+        .cursor_pointer()
+        .when(active, |s| s.bg(p.accent_bg))
+        .when(!active, |el| el.hover(move |s| s.bg(p.raised)))
 }

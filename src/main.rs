@@ -5,7 +5,7 @@ use gpui_component::Root;
 use prouse::storage::Store;
 use std::path::PathBuf;
 
-actions!(prouse, [Quit, Close, Choose, Find]);
+actions!(prouse, [Quit, Close, Choose, Find, FindCode]);
 
 fn main() {
     #[cfg(feature = "qa")]
@@ -19,6 +19,8 @@ fn main() {
         .find(|a| !a.to_string_lossy().starts_with('-'))
     {
         let _ = sender.try_send(arg.into());
+    } else if let Some(dir) = prouse::workspace::from_cwd() {
+        let _ = sender.try_send(dir);
     }
     let application = Application::new();
     application.on_open_urls(move |urls| {
@@ -41,12 +43,14 @@ fn main() {
             KeyBinding::new("cmd-w", Close, None),
             KeyBinding::new("cmd-o", Choose, None),
             KeyBinding::new("cmd-f", Find, None),
+            KeyBinding::new("cmd-shift-f", FindCode, None),
         ]);
         cx.set_menus(vec![Menu {
             name: "ProUse".into(),
             items: vec![
-                MenuItem::action("打开草案…", Choose),
+                MenuItem::action("打开工作区或草案…", Choose),
                 MenuItem::action("查找文件", Find),
+                MenuItem::action("搜索代码", FindCode),
                 MenuItem::separator(),
                 MenuItem::action("关闭窗口", Close),
                 MenuItem::action("退出 ProUse", Quit),

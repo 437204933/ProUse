@@ -101,7 +101,11 @@ def main():
         BINARY.parent.mkdir(parents=True, exist_ok=True)
         try:
             subprocess.run(["cargo", "build", "--features", "qa", *flags], cwd=ROOT, check=True)
-            shutil.copy2(ROOT / "target/debug/prouse", BINARY)
+            target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+            with tempfile.TemporaryDirectory(dir=BINARY.parent) as tmp:
+                staged = Path(tmp) / "draft"
+                shutil.copy2(target / "debug/prouse", staged)
+                staged.replace(BINARY)
         finally:
             subprocess.run(["cargo", "build", *flags], cwd=ROOT, check=True)
     if not BINARY.is_file():

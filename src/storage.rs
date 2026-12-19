@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::BTreeMap,
-    fs::{self, File, OpenOptions},
-    io::Write,
+    fs::{self, OpenOptions},
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -40,6 +40,12 @@ fn private_dir(path: &Path) -> Result<()> {
     checked_dir(path)
 }
 fn create(path: &Path, bytes: &[u8], flush: bool) -> Result<()> {
+    if path.extension().is_some_and(|ext| ext == "json") {
+        ensure!(
+            bytes.len() as u64 <= metadata_limit(path),
+            "草稿或进度过大，无法保存"
+        );
+    }
     let mut f = OpenOptions::new()
         .mode(0o600)
         .write(true)
@@ -52,6 +58,10 @@ fn create(path: &Path, bytes: &[u8], flush: bool) -> Result<()> {
     Ok(())
 }
 fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        bytes.len() as u64 <= metadata_limit(path),
+        "草稿或进度过大，旧记录已保留"
+    );
     let parent = path.parent().context("缺少保存目录")?;
     checked_dir(parent)?;
     let tmp = parent.join(stamp());
@@ -64,11 +74,36 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     res.context("保存失败，请检查可用空间和目录权限后重试")
 }
+fn metadata_limit(path: &Path) -> u64 {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("manifest.json" | "recent.json") => 32 * 1024 * 1024,
+        Some("session.json" | "draft.json") => 256 * 1024 * 1024,
+        _ => 256, // Ownership or migration marker.
+    }
+}
+fn read_metadata(path: &Path) -> Result<Vec<u8>> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("记录名称无效")?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let file = open_regular(&open_dir(parent)?, name)?;
+    let max = metadata_limit(path);
+    ensure!(file.metadata()?.len() <= max, "清单或本机记录过大");
+    let mut bytes = vec![];
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= max, "清单或本机记录过大");
+    Ok(bytes)
+}
+fn read_marker(path: impl AsRef<Path>) -> Result<String> {
+    Ok(String::from_utf8(read_metadata(path.as_ref())?)?)
+}
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    checked_file(path)?;
-    let file = File::open(path)?;
     // Do not include serde's offending input snippet in diagnostics.
-    serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| {
+    serde_json::from_slice(&read_metadata(path)?).map_err(|e| {
         anyhow::anyhow!(
             "清单或本机状态格式不正确，第 {} 行第 {} 列。检查必填字段及版本",
             e.line(),
@@ -181,7 +216,23 @@ impl Store {
         fs::DirBuilder::new().mode(0o700).create(&stage)?;
         let cleanup = Stage(stage.clone());
         let next = Self::new(stage);
-        let recent = old.recent()?;
+        // A malformed legacy index is not a reason to block an unrelated
+        // new workspace. Never copy malformed entries or mutate the old file.
+        // The independent per-snapshot import markers remain available.
+        let index = old.root.join("recent.json");
+        let recent = if present(&index)? {
+            checked_file(&index)?;
+            match serde_json::from_slice::<Vec<Recent>>(&read_metadata(&index)?) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|r| snapshot_key(&r.snapshot_id))
+                    .collect(),
+                Err(e) if e.is_io() => return Err(e.into()),
+                Err(_) => vec![],
+            }
+        } else {
+            vec![]
+        };
         if present(&old.snapshots())? {
             checked_dir(&old.snapshots())?;
             for entry in fs::read_dir(old.snapshots())? {
@@ -216,7 +267,7 @@ impl Store {
         }
         checked_dir(&self.root)?;
         checked_file(&marker)?;
-        ensure!(fs::read_to_string(&marker)? == id, "旧版快照索引不符");
+        ensure!(read_marker(&marker)? == id, "旧版快照索引不符");
         let target = self.snapshots().join(id);
         if present(&target)? {
             // Interrupted after publishing. Never replace a newer local copy.
@@ -224,7 +275,7 @@ impl Store {
             checked_dir(&target)?;
             checked_file(&target.join(".owned"))?;
             ensure!(
-                fs::read_to_string(target.join(".owned"))? == id,
+                read_marker(target.join(".owned"))? == id,
                 "本机副本标记不符"
             );
             fs::remove_file(marker)?;
@@ -237,11 +288,11 @@ impl Store {
         checked_dir(&folder)?;
         let owner = folder.join(".owned");
         checked_file(&owner)?;
-        ensure!(fs::read_to_string(owner)? == id, "旧版副本标记不符");
+        ensure!(read_marker(owner)? == id, "旧版副本标记不符");
         let stage = self.root.join(stamp());
         fs::DirBuilder::new().mode(0o700).create(&stage)?;
         let cleanup = Stage(stage.clone());
-        let mut book = Self::new(stage).open(&folder)?;
+        let mut book = Self::new(stage).open_impl(&folder, true)?;
         ensure!(
             book.snapshot.manifest.snapshot_id == id,
             "旧版快照与目录不符"
@@ -255,7 +306,7 @@ impl Store {
             checked_file(&draft)?;
             create(
                 &book.snapshot.folder.join("draft.json"),
-                &fs::read(draft)?,
+                &read_metadata(&draft)?,
                 true,
             )?;
         }
@@ -323,10 +374,10 @@ impl Store {
             let pending = self.legacy.is_some() && present(&marker)?;
             if pending {
                 checked_file(&marker)?;
-                ensure!(
-                    fs::read_to_string(&marker)? == id,
-                    "旧版快照索引不符，已取消清理"
-                );
+                ensure!(read_marker(&marker)? == id, "旧版快照索引不符，已取消清理");
+            }
+            if present(&self.snapshots())? {
+                checked_dir(&self.snapshots())?;
             }
             let copied = present(&target)?;
             if copied {
@@ -334,7 +385,7 @@ impl Store {
                 checked_dir(&target)?;
                 checked_file(&target.join(".owned"))?;
                 ensure!(
-                    fs::read_to_string(target.join(".owned"))? == id,
+                    read_marker(target.join(".owned"))? == id,
                     "未识别到应用副本，已取消清理"
                 );
             }
@@ -355,6 +406,9 @@ impl Store {
     /// Validate every byte before exposing a snapshot. Repeated references are
     /// verified once at import and checked again on the lazy file-open path.
     pub fn open(&self, input: &Path) -> Result<Book> {
+        self.open_impl(input, false)
+    }
+    fn open_impl(&self, input: &Path, restoring: bool) -> Result<Book> {
         self.upgrade()
             .context("导入旧版阅读记录失败，未更改旧副本")?;
         let manifest_path = if input.is_dir() {
@@ -392,7 +446,13 @@ impl Store {
                 .context("无法导入同一快照的旧进度，旧版记录已保留")?;
         }
         let folder = self.snapshots().join(&m.snapshot_id);
+        if present(&self.snapshots())? {
+            checked_dir(&self.snapshots())?;
+        }
         let existing = present(&folder)?;
+        if !existing && !restoring {
+            m.plan.check_incoming()?;
+        }
         let local = existing && source.canonicalize()? == folder.canonicalize()?;
         if existing {
             checked_dir(&self.root)?;
@@ -400,7 +460,7 @@ impl Store {
             checked_dir(&folder)?;
             checked_file(&folder.join(".owned"))?;
             ensure!(
-                fs::read_to_string(folder.join(".owned"))? == m.snapshot_id,
+                read_marker(folder.join(".owned"))? == m.snapshot_id,
                 "本机副本标记不符"
             );
         }
@@ -443,13 +503,8 @@ impl Store {
                 original.snapshot_id == m.snapshot_id && original.key() == m.key(),
                 "相同快照 ID 对应不同清单"
             );
-            let mut incoming = m.plan;
+            let incoming = m.plan;
             m = original;
-            let original_plan = std::mem::take(&mut m.plan);
-            // Structural checks on the incoming plan precede any repair.
-            let check = Snapshot::new(m.clone(), folder.clone(), details.clone())?;
-            incoming.validate_refs(&check)?;
-            m.plan = original_plan;
             Some(incoming)
         } else {
             None
@@ -463,7 +518,13 @@ impl Store {
         } else {
             Session::initial(&snap)
         };
-        if let Some(plan) = candidate {
+        if let Some(mut plan) = candidate {
+            if plan.parent_revision == Some(session.draft.revision)
+                && plan.revision > session.draft.revision
+            {
+                plan.check_incoming()?;
+            }
+            plan.validate_refs(&snap)?;
             session.receive(plan);
         }
         if let Some(tmp) = &staging {
@@ -589,6 +650,24 @@ mod upgrade {
         Ok(())
     }
 
+    #[test]
+    fn corrupt_recent_index_cannot_hide_a_valid_progress_file_on_upgrade() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let old = Store::new(tmp.path().join("Review Reader"));
+        let mut before = old.open(example())?;
+        let id = before.snapshot.sorted[0].clone();
+        before.session.read_file_ids.insert(id.clone());
+        before.save()?;
+        let index = old.root.join("recent.json");
+        fs::write(&index, b"[broken")?;
+        let new = Store::in_support(tmp.path(), false);
+        assert!(new.recent().is_err());
+        let imported = new.open(example())?;
+        assert!(imported.session.read_file_ids.contains(&id));
+        assert_eq!(fs::read(index)?, b"[broken");
+        assert_eq!(new.recent()?.len(), 1);
+        Ok(())
+    }
     #[test]
     fn upgrade_rejects_dangling_and_live_symlinks() -> Result<()> {
         let tmp = tempfile::tempdir()?;

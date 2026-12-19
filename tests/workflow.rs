@@ -733,3 +733,211 @@ fn a_new_choice_or_new_plan_supersedes_a_temporarily_hidden_group() {
     s.align_scope(snap);
     assert_eq!(s.key(), "m-retry");
 }
+
+#[test]
+fn an_older_import_cannot_evict_a_reviewable_candidate() {
+    let (_dir, _store, mut book) = setup();
+    let s = &mut book.session;
+    let mut good = s.draft.clone();
+    good.parent_revision = Some(good.revision);
+    good.revision += 2;
+    s.receive(good.clone());
+    for (parent, revision) in [
+        (None, good.revision + 1),
+        (good.parent_revision, good.revision - 1),
+    ] {
+        let mut other = good.clone();
+        other.parent_revision = parent;
+        other.revision = revision;
+        other.modules[0].purpose = "早期草案".into();
+        s.receive(other);
+        assert_eq!(s.candidate.as_ref(), Some(&good));
+        assert!(!s.candidate_is_stale());
+    }
+    s.accept_candidate(&book.snapshot).unwrap();
+}
+
+#[test]
+fn preserve_pending_symbol_and_flat_mode_across_another_adjustment() {
+    let (_dir, _store, mut b) = setup();
+    let s = &mut b.session;
+    s.confirm(&b.snapshot).unwrap();
+    s.adjust();
+    s.change(&b.snapshot, |d| {
+        let q = &mut d.modules[0].focus[0];
+        q.symbol = Some("validateInput".into());
+        q.side = None;
+        q.line = None;
+        Ok(())
+    })
+    .unwrap();
+    s.flat();
+    let edited = s.draft.clone();
+    assert!(edited.modules[0].pending);
+    assert_eq!(
+        edited.modules[0].focus[0].symbol.as_deref(),
+        Some("validateInput")
+    );
+    s.adjust();
+    s.change(&b.snapshot, |d| {
+        d.modules[0].title = "临时".into();
+        Ok(())
+    })
+    .unwrap();
+    s.cancel();
+    assert_eq!(s.mode, Mode::Flat);
+    assert_eq!(s.draft, edited);
+    assert!(s.confirmed.is_some());
+}
+
+#[test]
+fn old_confirmed_titles_remain_readable_but_invalid_coverage_does_not() {
+    let (_dir, _store, mut b) = setup();
+    let s = &mut b.session;
+    s.confirm(&b.snapshot).unwrap();
+    for title in ["双向\u{fe0f}", " 原有标题 ", "..."] {
+        let confirmed = s.confirmed.as_mut().unwrap();
+        confirmed.modules[0].title = title.into();
+        assert!(!confirmed.errors(&b.snapshot).is_empty());
+        s.validate(&b.snapshot).unwrap();
+        assert_eq!(s.confirmed.as_ref().unwrap().modules[0].title, title);
+    }
+    s.confirmed.as_mut().unwrap().modules[0].file_ids.clear();
+    assert!(s.validate(&b.snapshot).is_err());
+}
+
+#[test]
+fn checks_follow_their_primary_file_on_move_and_split() {
+    let (_dir, _store, book) = setup();
+    let mut p = book.session.draft;
+    let owner = p.modules[0].id.clone();
+    let other = p.modules[1].id.clone();
+    let f = p.modules[0].file_ids[0].clone();
+    let related = p.modules[0].file_ids[1].clone();
+    p.modules[0].focus = vec![Focus {
+        id: "q-1".into(),
+        question: "切换时保留输入吗？".into(),
+        file_id: f.clone(),
+        related_file_ids: vec![related.clone()],
+        ..Default::default()
+    }];
+    p.modules[0].shared_reasons.insert(f.clone(), "输入".into());
+    let mut split = p.clone();
+    let mut moved = Ids::new();
+    moved.insert(f.clone());
+    p.transfer(&owner, &other, &moved, Transfer::Move).unwrap();
+    p.validate_refs(&book.snapshot).unwrap();
+    assert!(p.group(&owner).unwrap().focus.is_empty());
+    let target = p.group(&other).unwrap();
+    assert!(
+        target
+            .focus
+            .iter()
+            .any(|q| q.question == "切换时保留输入吗？")
+    );
+    assert!(target.shared_reasons[&f].contains("输入"));
+    let fresh = Module {
+        id: "new".into(),
+        title: "单独检查".into(),
+        importance: "high".into(),
+        ..Default::default()
+    };
+    split.split(&owner, fresh, &moved, &Ids::new()).unwrap();
+    split.validate_refs(&book.snapshot).unwrap();
+    let q = &split.group("new").unwrap().focus[0];
+    assert_eq!(q.file_id, f);
+    assert!(q.related_file_ids.is_empty());
+}
+
+#[test]
+fn assigning_one_file_keeps_the_unassigned_panel_until_empty() {
+    let (_temp, _store, mut b) = setup();
+    let a = Ids::from([id(&b, "validate.ts")]);
+    let c = Ids::from([id(&b, "retry.ts")]);
+    let (s, snap) = (&mut b.session, &b.snapshot);
+    s.change(snap, |p| {
+        p.transfer("m-input", "", &a, Transfer::Remove)?;
+        p.transfer("m-retry", "", &c, Transfer::Remove)
+    })
+    .unwrap();
+    s.select("");
+    assert_eq!(s.draft.coverage(snap).missing.len(), 2);
+    s.change(snap, |p| p.transfer("", "m-input", &a, Transfer::Move))
+        .unwrap();
+    assert!(s.selected.is_empty());
+    s.undo();
+    s.align_scope(snap);
+    assert!(s.selected.is_empty());
+    s.redo();
+    s.align_scope(snap);
+    assert!(s.selected.is_empty());
+    s.change(snap, |p| p.transfer("", "m-retry", &c, Transfer::Move))
+        .unwrap();
+    assert!(s.draft.coverage(snap).missing.is_empty());
+    assert!(s.current().is_some());
+}
+
+#[test]
+fn broken_checkpoint_structure_never_becomes_an_applicable_revision() {
+    let (tmp, store, b) = setup();
+    let src = edit(&tmp);
+    let mut clean = b.snapshot.manifest.clone();
+    clean.plan.parent_revision = Some(b.session.draft.revision);
+    clean.plan.revision += 1;
+    let before = fs::read(b.snapshot.folder.join("session.json")).unwrap();
+    let invalid = Store::new(tmp.path().join("other"));
+    for i in 0..5 {
+        let mut m = clean.clone();
+        let q = &mut m.plan.modules[0].focus;
+        match i {
+            0 => q[1].id = q[0].id.clone(),
+            1 => q[0].file_id = id(&b, "retry.ts"),
+            2 => q[0].question = "  ".into(),
+            3 => q[0].id = "../q".into(),
+            _ => q[0].related_file_ids = vec![q[0].file_id.clone()],
+        }
+        write(&src, &m);
+        assert!(store.open(&src).is_err());
+        assert!(invalid.open(&src).is_err());
+        assert_eq!(
+            fs::read(b.snapshot.folder.join("session.json")).unwrap(),
+            before
+        );
+    }
+    write(&src, &clean);
+    assert!(store.open(&src).unwrap().session.candidate.is_some());
+    assert!(invalid.open(&src).is_ok());
+}
+
+#[test]
+fn deleting_the_same_checkpoint_twice_never_removes_a_neighbor() {
+    let (_dir, _store, mut b) = setup();
+    let group = &mut b.session.draft.modules[0];
+    let first = group.focus[0].id.clone();
+    let second = group.focus[1].id.clone();
+    group.remove_check(&first).unwrap();
+    assert!(group.pending && group.remove_check(&first).is_err());
+    assert_eq!(group.focus[0].id, second);
+}
+
+#[test]
+fn excessive_or_linked_manifests_leave_progress_untouched() {
+    let (tmp, store, b) = setup();
+    let src = edit(&tmp);
+    let input = src.join("manifest.json");
+    let prior = fs::read(b.snapshot.folder.join("session.json")).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&input)
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(store.open(&src).is_err());
+    fs::remove_file(&input).unwrap();
+    symlink(demo().join("manifest.json"), &input).unwrap();
+    assert!(store.open(&src).is_err());
+    assert_eq!(
+        fs::read(b.snapshot.folder.join("session.json")).unwrap(),
+        prior
+    );
+}

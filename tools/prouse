@@ -1,0 +1,26 @@
+#!/bin/zsh -f
+# Open the nearest review workspace (or a chosen folder) in a running app.
+set -eu
+if [[ "$#" -gt 1 || "${1:-}" == --help || "${1:-}" == -h ]]; then
+    print '用法  prouse [工作区或草稿目录]'
+    exit $(( $# > 1 ))
+fi
+target="${1:-$PWD}"
+if [[ "$#" -eq 0 || "$target" == "." ]]; then
+    current="$PWD"
+    while [[ "$current" != / ]]; do
+        if [[ -d "$current/.prouse" || -e "$current/.git" ]]; then
+            target="$current"
+            break
+        fi
+        current="${current:h}"
+    done
+fi
+[[ -e "$target" ]] || { print -u2 "找不到路径 $target"; exit 1; }
+for app in "${0:A:h:h}/dist/ProUse.app" "$HOME/Applications/ProUse.app" "/Applications/ProUse.app"; do
+    if [[ -x "$app/Contents/MacOS/prouse" ]]; then
+        exec /usr/bin/open -a "$app" "${target:a}"
+    fi
+done
+print -u2 '找不到 ProUse.app。请安装到「应用程序」或在项目根目录运行 python3 -B tools/bundle.py。'
+exit 1

@@ -12,13 +12,18 @@ let privateHome = fm.temporaryDirectory.appendingPathComponent("reader-ls-\(UUID
 let scopeFixture = CommandLine.arguments.contains("--scope")
 let bundled = CommandLine.arguments.contains("--bundled")
 let desktop = CommandLine.arguments.contains("--desktop")
+let workspace = CommandLine.arguments.contains("--workspace")
+let cli = CommandLine.arguments.contains("--cli")
+let example = app.appendingPathComponent("Contents/Resources/Example", isDirectory: true)
+let project = bundled ? example : privateHome.appendingPathComponent("Offline project", isDirectory: true)
+guard (!workspace || (!bundled && !desktop)) && (!cli || workspace) else { exit(2) }
 guard !bundled || (!desktop && !scopeFixture) else {
     print("Choose the bundled demo or the external fixture, not both.")
     exit(2)
 }
-let fixture = root.appendingPathComponent(scopeFixture ? ".build/packages/scope" : "examples/packages/demo")
+let fixture = bundled ? example.appendingPathComponent(".prouse/search") : root.appendingPathComponent(scopeFixture ? ".build/packages/scope" : "examples/packages/demo")
 let fixtureInput=fixture.appendingPathComponent("manifest.json")
-let input = desktop ? fixtureInput : (bundled ? app.appendingPathComponent("Contents/Resources/Example/manifest.json") : privateHome.appendingPathComponent("offline example/manifest.json"))
+let input = (desktop || bundled) ? fixtureInput : privateHome.appendingPathComponent(workspace ? "Offline project/.prouse/search/manifest.json" : "offline example/manifest.json")
 let config = NSWorkspace.OpenConfiguration()
 config.activates = false
 config.hides = true
@@ -54,6 +59,10 @@ func test(prepareLegacy: Bool = false) throws -> Int32 {
     if !upgrading {
         try fm.createDirectory(at:privateHome,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         if input.path.hasPrefix(privateHome.path+"/") {
+            if workspace {
+                try fm.createDirectory(at:project.appendingPathComponent(".prouse"),withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+                try fm.createDirectory(at:project.appendingPathComponent("src/nested"), withIntermediateDirectories:true)
+            }
             try fm.copyItem(at:fixture,to:input.deletingLastPathComponent())
         }
     }
@@ -90,15 +99,45 @@ func test(prepareLegacy: Bool = false) throws -> Int32 {
     send.hides=true
     send.addsToRecentItems=false
     var document:NSRunningApplication?
-    let selected = CommandLine.arguments.contains("--directory") ? input.deletingLastPathComponent() : input
-    ws.open([selected],withApplicationAt:app,configuration:send) { instance,err in
-        document=instance
-        error=err
+    let selected = (workspace || bundled) ? project : (CommandLine.arguments.contains("--directory") ? input.deletingLastPathComponent() : input)
+    if cli {
+        let p = Process()
+        let fromSource = root.appendingPathComponent("tools/prouse")
+        let installed = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/prouse")
+        let useInstalled = installed.resolvingSymlinksInPath().path == fromSource.resolvingSymlinksInPath().path
+        p.executableURL = useInstalled ? installed : fromSource
+        print("CLI source",useInstalled ? "installed symlink" : "checkout")
+        p.currentDirectoryURL = project.appendingPathComponent("src/nested")
+        try p.run()
+        guard spin(12, { !p.isRunning }) else {
+            p.terminate()
+            print("The standalone CLI did not finish.")
+            return 1
+        }
+        guard p.terminationStatus == 0 else { return 1 }
+        document = own
+    } else {
+        ws.open([selected],withApplicationAt:app,configuration:send) { instance,err in
+            document=instance
+            error=err
+        }
     }
     guard spin(12, {fm.fileExists(atPath:session.path) && document != nil}),
           document?.processIdentifier == own.processIdentifier else {
         print("Did not receive matching document event in private home.",String(describing:error),"same pid",document?.processIdentifier==own.processIdentifier,"copy",fm.fileExists(atPath:session.path),"started import",fm.fileExists(atPath:folder.deletingLastPathComponent().path))
         return 1
+    }
+    if workspace || bundled {
+        guard spin(12, {
+            guard let bytes = try? Data(contentsOf: session),
+                  let saved = try? JSONSerialization.jsonObject(with: bytes) as? [String:Any],
+                  let actual = saved["workspace"] as? String else { return false }
+            return URL(fileURLWithPath:actual).resolvingSymlinksInPath().path == project.resolvingSymlinksInPath().path
+        }) else {
+            print("Missing or incorrect worktree after opening project directory.")
+            return 1
+        }
+        print("Workspace draft discovered, project binding verified, CLI", cli)
     }
     let s=try JSONSerialization.jsonObject(with:Data(contentsOf:session)) as! [String:Any]
     let draft=s["draft"] as? [String:Any]
@@ -107,10 +146,18 @@ func test(prepareLegacy: Bool = false) throws -> Int32 {
     let files=local["files"] as? [[String:Any]]
     let mode=(s["mode"] as? String)?.lowercased()
     guard s["snapshotId"] as? String == id,
-          modules?.count == (scopeFixture ? 3 : 2), files?.count == (scopeFixture ? 7 : 3), mode=="draft",
+          modules?.count == (bundled ? 4 : scopeFixture ? 3 : 2), files?.count == (bundled ? 11 : scopeFixture ? 7 : 3), mode=="draft",
           (s["confirmed"] == nil || s["confirmed"] is NSNull), s["readFileIds"] as? [String] == (upgrading ? [readID] : []) else {
         print("Unexpected state after import",String(describing:mode))
         return 1
+    }
+    if bundled {
+        guard s["featuresOnly"] as? Bool == true,
+              (modules?.first?["feature"] as? [String:Any])?["title"] as? String == "搜索与结果浏览",
+              fm.fileExists(atPath: project.appendingPathComponent("src/shared/format.ts").path) else {
+            print("Missing grouped feature or unchanged source in example.")
+            return 1
+        }
     }
     if scopeFixture {
         guard s["featuresOnly"] as? Bool == true,

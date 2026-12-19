@@ -2296,7 +2296,7 @@ class Inputs(unittest.TestCase):
         self.stub("D03")
         parent = self.root / "publish"
         parent.mkdir()
-        original = pack.check
+        original = pack.verify_copy
 
         def relocate(*args, **kw):
             result = original(*args, **kw)
@@ -2305,7 +2305,7 @@ class Inputs(unittest.TestCase):
             return result
 
         with (
-            patch.object(pack, "check", side_effect=relocate),
+            patch.object(pack, "verify_copy", side_effect=relocate),
             self.assertRaisesRegex(ValueError, "Output parent changed"),
         ):
             group.run(self.stage, parent / "output")
@@ -2584,6 +2584,395 @@ class Inputs(unittest.TestCase):
         update.write_bytes(pack.encode(plan))
         pack.revise(draft, update, self.root / "allowed")
         self.assertEqual(pack.check(self.root / "allowed", complete=False)["plan"], plan)
+
+    def test_feature_delivery_and_workspace_isolation(self):
+        spec = self.stub("D03")["stage"]
+        outcome = {"title": "购物车结算", "summary": "改变数量后立即更新金额。"}
+        for g in spec["context"]["goals"]:
+            g["feature"] = outcome
+        self.stage.write_bytes(pack.encode(spec))
+        desk = self.root / "workspace"
+        desk.mkdir()
+        out = desk / ".prouse" / "checkout"
+        manifest = group.run(self.stage, out)["manifest"]
+        self.assertEqual(pack.check(out), manifest)
+        self.assertGreater(len(manifest["plan"]["modules"]), 1)
+        self.assertTrue(all(m["feature"] == outcome for m in manifest["plan"]["modules"]))
+        self.assertEqual({p.name for p in desk.iterdir()}, {".prouse"})
+        self.assertEqual((out.parent / ".gitignore").read_text(), "*\n")
+        self.assertEqual(out.parent.stat().st_mode & 0o077, 0)
+        with self.assertRaises(ValueError):
+            group.run(self.stage, out)
+        self.assertEqual(group.run(self.stage, out.parent / "again")["manifest"], manifest)
+        (out / "draft.json").write_bytes(pack.encode(manifest))
+        next_plan = copy.deepcopy(manifest["plan"])
+        next_plan.update(parentRevision=1, revision=2)
+        next_plan["modules"][0]["feature"] = dict(outcome, title="another")
+        changes = self.root / "revised.json"
+        changes.write_bytes(pack.encode(next_plan))
+        with self.assertRaises(ValueError):
+            pack.revise(out / "draft.json", changes, self.root / "overwritten")
+
+    def test_workspace_only_uses_own_ignored_folder(self):
+        self.stub("D03")
+        destination = self.root / ".prouse"
+        destination.mkdir(mode=0o700)
+        ignore = destination / ".gitignore"
+        ignore.write_text("keep\n")
+        for path in (destination / "x", destination / "nested" / "x", destination / ".hidden"):
+            with self.assertRaises(ValueError):
+                group.run(self.stage, path)
+        self.assertEqual(ignore.read_text(), "keep\n")
+        ignore.unlink()
+        external = self.root / "external"
+        external.write_text("*\n")
+        ignore.symlink_to(external)
+        with self.assertRaises(ValueError):
+            group.run(self.stage, destination / "unsafe")
+        self.assertFalse((destination / "unsafe").exists())
+        self.assertEqual(external.read_text(), "*\n")
+        ignore.unlink()
+        destination.chmod(0o755)
+        with self.assertRaises(ValueError):
+            group.run(self.stage, destination / "unsafe")
+
+    def test_feature_evidence_and_related_files(self):
+        spec = self.stub("D01")["stage"]
+        goal = spec["context"]["goals"][0]
+        goal.update(terms=["checkout"], feature={"title": "结算", "summary": "确认付款。"})
+        spec["files"] = []
+        for i in range(8):
+            name = f"checkout{i}.ts"
+            spec["files"].append(dict(key=f"f{i}", newPath=name, after=name))
+            (self.data / name).write_text(f"checkout({i});\n")
+        self.stage.write_bytes(pack.encode(spec))
+        original = group.run(self.stage, self.out)["manifest"]
+        mod = original["plan"]["modules"][0]
+        self.assertEqual(len(mod["focus"]), 6)
+        ids = mod["fileIds"]
+        first = mod["focus"][0]
+        others = [fid for fid in ids if fid != first["fileId"]][:2]
+        first["relatedFileIds"] = others
+        (self.out / "manifest.json").write_bytes(pack.encode(original))
+        self.assertEqual(pack.check(self.out), original)
+        for value in ([others[0], others[0]], ["other"], [first["fileId"]], "not-a-list"):
+            first["relatedFileIds"] = value
+            (self.out / "manifest.json").write_bytes(pack.encode(original))
+            with self.assertRaises(ValueError):
+                pack.check(self.out)
+        for value in ("", "x" * 65, "line\nbreak", " padded "):
+            goal["feature"]["title"] = value
+            self.stage.write_bytes(pack.encode(spec))
+            with self.assertRaises(ValueError):
+                group.run(self.stage, self.root / "invalid")
+
+    def test_feature_boundary_and_supplement(self):
+        spec = self.stub("D03")["stage"]
+        goals = spec["context"]["goals"]
+        f = {"title": "结算", "summary": "重算优惠。"}
+        for g in goals:
+            g["feature"] = f.copy()
+        for patch in ({"summary": "不同描述。"}, {"summary": "分段\u2028内容"}):
+            goals[-1]["feature"] = {**f, **patch}
+            self.stage.write_bytes(pack.encode(spec))
+            with self.assertRaises(ValueError):
+                group.run(self.stage, self.root / "invalid")
+        goals[-1]["feature"] = f
+        spec["decision"] = {"mode": "combine"}
+        self.stage.write_bytes(pack.encode(spec))
+        manifest = group.run(self.stage, self.out)["manifest"]
+        mod, = manifest["plan"]["modules"]
+        self.assertEqual(mod["feature"], f)
+        base = self.out / "draft.json"
+        plan = self.root / "next.json"
+        for i, (pending, links, accept) in enumerate([
+            (False, None, False), (False, [], False), (True, [], True), (True, None, True)
+        ]):
+            current = copy.deepcopy(manifest)
+            block = current["plan"]["modules"][0]
+            block["pending"] = pending
+            q = block["focus"][0]
+            if links is not None:
+                q["relatedFileIds"] = links
+            base.write_bytes(pack.encode(current))
+            q["relatedFileIds"] = [k for k in block["fileIds"] if k != q["fileId"]][:1]
+            current["plan"].update(revision=2, parentRevision=1)
+            plan.write_bytes(pack.encode(current["plan"]))
+            out = self.root / ".prouse" / f"revision-{i}"
+            if accept:
+                pack.revise(base, plan, out)
+                self.assertEqual(pack.check(out)["plan"], current["plan"])
+            else:
+                with self.assertRaises(ValueError):
+                    pack.revise(base, plan, out)
+
+    def test_workspace_case_variants_are_not_alternate_output_routes(self):
+        self.stub("D03")
+        for name in (".PrOUse/test", ".PROUSE/extra/test", ".prouse/.prouse/test"):
+            with self.assertRaises(ValueError):
+                group.run(self.stage, self.root / name)
+        self.assertFalse((self.root / ".prouse").exists())
+
+    def test_new_feature_rejects_ambiguous_labels_and_invisible_characters(self):
+        spec = self.stub("D03")["stage"]
+        a, b = spec["context"]["goals"][:2]
+        b["title"] = "ＰＡＹ"
+        for name in ("Pay", "pay\u200b", "p\u2800ay", "p\u3000ay", "..."):
+            a["feature"] = dict(title=name, summary="确认支付。")
+            self.stage.write_bytes(pack.encode(spec))
+            with self.assertRaises(ValueError):
+                group.run(self.stage, self.out)
+            self.assertFalse(self.out.exists())
+
+    def test_linked_files_map_keys_without_leaving_invalid_workspace_output(self):
+        header = dict(title="价格计算", sourceLabel="本机", beforeLabel="old", afterLabel="new")
+        files = [dict(key=x, newPath=x+".ts") for x in ("a", "b")]
+        data = {(k, "after"): k.encode() for k in ("a", "b")}
+        hint = dict(id="q", fileId="a", relatedFileIds=["a"], question="结果是否更新？",
+                    rationale="金额变更", side="after", line=1)
+        mod = dict(id="sum", title="求和", importance="high", fileIds=["a", "b"], focus=[hint], pending=True)
+        spec = dict(header, files=files, plan=dict(revision=1, modules=[mod]))
+        dest = self.root / ".prouse" / "new"
+        for links in (["a"], ["not-known"], [[]], ["b", "b"]):
+            hint["relatedFileIds"] = links
+            with self.assertRaises(ValueError):
+                pack.build(spec, data, dest)
+            self.assertFalse(dest.parent.exists())
+        hint["relatedFileIds"] = ["b"]
+        dest.parent.symlink_to(self.data, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            pack.build(spec, data, dest)
+        self.assertFalse((self.data / ".gitignore").exists())
+        dest.parent.unlink()
+        draft = pack.build(spec, data, dest)
+        question = draft["plan"]["modules"][0]["focus"][0]
+        self.assertEqual(question["relatedFileIds"], [draft["files"][1]["id"]])
+        base = dest / "draft.json"
+        base.write_bytes(pack.encode(draft))
+        question["relatedFileIds"] = []
+        draft["plan"].update(revision=2, parentRevision=1)
+        new = self.root / "clear.json"
+        new.write_bytes(pack.encode(draft["plan"]))
+        with self.assertRaises(ValueError):
+            pack.revise(base, new, self.root / "unexpected")
+
+    def test_explicit_six_ordinary_plus_shared_and_combine_fallback(self):
+        spec = self.stub("D01")["stage"]
+        goals = spec["context"]["goals"]
+        g = goals[0]
+        g.update(terms=["reopen"], feature=dict(title="共享调度", summary="重新打开和打印时复用调度。"))
+        goals.append(dict(g, id="print", title="打印", terms=["reprint"], result="重新打印"))
+        spec["context"]["claims"] = []
+        spec["decision"] = {}
+        spec["files"] = []
+        for i, fn in enumerate(["reopen"] * 8 + ["reprint"] * 8):
+            name = f"action{i}.ts"
+            spec["files"].append(dict(key=f"src{i}", newPath=name, after=name))
+            (self.data / name).write_text(fn + "();\n")
+        (self.data / "old").write_text("reopen\n")
+        (self.data / "new").write_text("reopen\nreprint\n")
+        for i in range(3):
+            name = f"shared{i}.md"
+            spec["files"].append(dict(key=f"s{i}", oldPath=name, newPath=name, before="old", after="new"))
+        self.stage.write_bytes(pack.encode(spec))
+        groups = group.run(self.stage, self.root / ".prouse" / "started")["manifest"]["plan"]["modules"]
+        self.assertEqual(len(groups), 2)
+        for block in groups:
+            shared = set(block["sharedReasons"])
+            targets = {q["fileId"] for q in block["focus"] if q.get("line")}
+            self.assertEqual((len(shared),len(targets - shared)), (3,6))
+            self.assertTrue(shared <= targets)
+        spec["decision"] = {"mode": "combine"}
+        goals[1]["feature"] = dict(g["feature"], title="打印单据")
+        for i in range(2):
+            self.stage.write_bytes(pack.encode(spec))
+            result = group.run(self.stage, self.root / ".prouse" / f"combined{i}")["manifest"]
+            combined, = result["plan"]["modules"]
+            self.assertNotIn("feature", combined)
+            self.assertEqual(len(combined["focus"]),3)
+            goals[1].pop("feature", None)
+
+    def test_verify_copy_checks_exact_manifest_and_blob_before_publishing(self):
+        from unittest.mock import patch
+        self.stub("D03")
+        original = pack.verify_copy
+        for attack in ("payload", "manifest"):
+            def altered(package, encoded, content):
+                path = (package / "blobs" / next(iter(content))) if attack == "payload" else package / "manifest.json"
+                path.write_bytes(b"bad")
+                original(package, encoded, content)
+            with patch.object(pack, "verify_copy", side_effect=altered), self.assertRaises(ValueError):
+                group.run(self.stage, self.out)
+            self.assertFalse(self.out.exists())
+
+    def test_plain_modules_use_the_same_printable_title_gate(self):
+        spec = self.stub("D03")["stage"]
+        a, b = spec["context"]["goals"][:2]
+        b["feature"] = dict(title="Pay", summary="确认支付。")
+        for suffix in ("\u200b", "\u2800", "\uffa0", "\u3164", "\u115f", "\u1160", "\n",
+                       "\u034f", "\u17b4", "\u17b5", "\u180c", "\u180f", "\ufe0f", "\U000e0100"):
+            for key in ("summary", "title"):
+                value = dict(title="Pay", summary="确认支付。")
+                value[key] += suffix
+                with self.assertRaisesRegex(ValueError, "single-line feature"):
+                    pack.feature(dict(title="交易", feature=value), {})
+            a["title"] = "pay" + suffix
+            self.stage.write_bytes(pack.encode(spec))
+            with self.assertRaisesRegex(ValueError, "single-line module"):
+                group.run(self.stage, self.out)
+            self.assertFalse(self.out.exists())
+
+    def test_one_shared_anchor_leaves_three_ordinary_slots_in_either_order(self):
+        spec = self.stub("D13")["stage"]
+        manifest = group.run(self.stage, self.out)["manifest"]
+        self.assertEqual(sum(len(m.get("sharedReasons", {})) for m in manifest["plan"]["modules"]), 2)
+        for module in manifest["plan"]["modules"]:
+            shared = set(module.get("sharedReasons", {}))
+            files = {q["fileId"] for q in module["focus"]}
+            self.assertEqual(len(files - shared), 3)
+            self.assertTrue(shared <= files)
+        spec["files"].reverse()
+        self.stage.write_bytes(pack.encode(spec))
+        result = group.run(self.stage, self.root / "reversed")["manifest"]
+        for module in result["plan"]["modules"]:
+            shared = set(module.get("sharedReasons", {}))
+            files = {q["fileId"] for q in module["focus"]}
+            self.assertEqual(len(files - shared), 3)
+            self.assertTrue(shared <= files)
+
+    def test_matching_styles_do_not_replace_the_behavior_entry_on_ties(self):
+        spec = self.stub("D19")["stage"]
+        for folder in ("order1", "order2"):
+            self.stage.write_bytes(pack.encode(spec))
+            manifest = group.run(self.stage, self.root / folder)["manifest"]
+            paths = {f["id"]: f["newPath"] for f in manifest["files"]}
+            points = manifest["plan"]["modules"][0]["focus"]
+            self.assertEqual(paths[points[0]["fileId"]], "editor/show.ts")
+            self.assertIn("theme/badge.css", {paths[q["fileId"]] for q in points})
+            spec["files"].reverse()
+
+    def test_new_modules_and_explicit_features_use_consistent_titles(self):
+        for name in ("...", " pay ", "x" * 65, ""):
+            with self.assertRaises(ValueError):
+                pack.feature(dict(title=name), {})
+        self.assertIsNone(pack.feature(dict(title=""), {}, complete=False))
+
+    def test_dedicated_entry_precedes_shared_dispatch(self):
+        self.stub("D03")
+        manifest = group.run(self.stage, self.out)["manifest"]
+        for module in manifest["plan"]["modules"]:
+            targets = [point["fileId"] for point in module["focus"]]
+            self.assertTrue(module["sharedReasons"])
+            self.assertNotIn(targets[0], module["sharedReasons"])
+            self.assertTrue(set(module["sharedReasons"]) <= set(targets))
+
+    def test_nonmatching_styles_never_displace_a_matching_test(self):
+        spec = self.stub("D01")["stage"]
+        result = group.run(self.stage, self.out)["manifest"]
+        paths = {f["id"]: f["newPath"] for f in result["files"]}
+        points = result["plan"]["modules"][0]["focus"]
+        self.assertEqual({paths[q["fileId"]] for q in points},
+                         {"qa/input.test.ts", "ui/start.ts", "telemetry/events.ts"})
+        self.assertNotEqual(paths[points[0]["fileId"]], "qa/input.test.ts")
+        for i in range(4):
+            spec["files"].append(dict(key=f"css{i}", newPath=f"theme/{i}.css", after="no-signal"))
+        (self.data / "no-signal").write_text("h1 { margin: 0; }\n")
+        self.stage.write_bytes(pack.encode(spec))
+        more = group.run(self.stage, self.root / "more")["manifest"]
+        self.assertEqual(more["plan"]["modules"][0]["focus"], points)
+
+    def test_combined_title_retains_all_acceptance_criteria_with_bounded_label(self):
+        spec = self.stub("D03")["stage"]
+        a, b = spec["context"]["goals"]
+        for i, sizes in enumerate(((31, 32), (32, 32), (64, 64))):
+            a.update(title="结" * sizes[0])
+            b.update(title="算" * sizes[1])
+            spec["decision"] = {"mode": "combine"} if i != 2 else {}
+            if i == 2:
+                spec["context"]["claims"] = [dict(sourceId=a["sourceIds"][0], relation="combine")]
+            self.stage.write_bytes(pack.encode(spec))
+            dst = self.root / f"combined-{i}"
+            block, = group.run(self.stage, dst)["manifest"]["plan"]["modules"]
+            self.assertLessEqual(len(block["title"]), 64)
+            if i == 0:
+                self.assertEqual(block["title"], a["title"] + "与" + b["title"])
+            self.assertIn(a["title"], block["scope"])
+            self.assertIn(b["title"], block["scope"])
+            self.assertEqual(pack.check(dst)["plan"]["modules"], [block])
+
+    def test_repair_cannot_clear_an_invalid_title_while_peers_stay_pending(self):
+        self.stub("D03")
+        draft = group.run(self.stage, self.out)["manifest"]
+        a, b = draft["plan"]["modules"]
+        a.update(pending=True, reason="", title=" long ")
+        b.update(pending=True)
+        base, update = self.out / "draft.json", self.root / "repair.json"
+        base.write_bytes(pack.encode(draft))
+        plan = copy.deepcopy(draft["plan"])
+        plan.update(revision=2, parentRevision=1)
+        plan["modules"][0].update(reason="避免漏算费用", pending=False)
+        update.write_bytes(pack.encode(plan))
+        with self.assertRaisesRegex(ValueError, "short module title"):
+            pack.revise(base, update, self.root / "invalid")
+
+    def test_forbid_system_roots_before_creating_a_workspace(self):
+        from unittest.mock import patch
+        system = Path(Path.home().anchor)
+        for path in (system, Path.home(), Path(tempfile.gettempdir()), system / "tmp",
+                     system / "var", system / "var" / "tmp"):
+            with patch.object(Path, "mkdir", side_effect=AssertionError("unauthorized write")):
+                with self.assertRaisesRegex(ValueError, "absolute"):
+                    pack.workspace_output(path / ".prouse" / "ignore")
+
+    def test_changed_call_precedes_an_unchanged_definition(self):
+        spec = self.stub("D01")["stage"]
+        g = spec["context"]["goals"][0]
+        g["terms"] = ["validateInput"]
+        spec["files"] = [
+            dict(key="a", oldPath="a.ts", newPath="a.ts", before="old", after="updated"),
+            dict(key="z", newPath="z.ts", after="call"),
+        ]
+        spec["decision"] = dict(mode="separate", placements={"a":[g["id"]], "z":[g["id"]]})
+        definition = "function validateInput() { return true; }\n"
+        (self.data / "old").write_text(definition)
+        (self.data / "updated").write_text(definition + "const debug = true;\n")
+        (self.data / "call").write_text("validateInput(x);\n")
+        self.stage.write_bytes(pack.encode(spec))
+        m = group.run(self.stage, self.out)["manifest"]
+        paths = {f["id"]: f["newPath"] for f in m["files"]}
+        self.assertEqual(paths[m["plan"]["modules"][0]["focus"][0]["fileId"]], "z.ts")
+
+    def test_change_beats_weak_path_hints_even_for_telemetry_or_a_test(self):
+        spec = self.stub("D01")["stage"]
+        goal = spec["context"]["goals"][0]
+        goal["terms"] = ["checkout"]
+        spec["files"] = [
+            dict(key=f"path{i}", newPath=f"src/checkout-{i}.ts", after="empty") for i in range(4)
+        ]
+        spec["files"].append(dict(key="hit", newPath="events.ts", after="changed"))
+        spec["decision"] = dict(mode="separate", placements={f["key"]:[goal["id"]] for f in spec["files"]})
+        (self.data / "changed").write_text("checkout(order);\n")
+        (self.data / "empty").write_text("const debug = 1;\n")
+        for i, path in enumerate(("telemetry/events.ts", "qa/order.test.ts", "src/analytics/handler.ts")):
+            spec["files"][-1]["newPath"] = path
+            self.stage.write_bytes(pack.encode(spec))
+            m = group.run(self.stage, self.root / f"block{i}")["manifest"]
+            files = {f["id"]: f["newPath"] for f in m["files"]}
+            first = m["plan"]["modules"][0]["focus"][0]
+            self.assertEqual((files[first["fileId"]],first["line"]), (path,1))
+
+    def test_nested_behavior_titles_are_scoped_below_a_visible_feature(self):
+        # Top-level collisions are rejected. A behavior under a different
+        # heading is not a top-level title and need not be renamed.
+        x = dict(title="Pay", feature=dict(title="Checkout", summary="Review order."))
+        y = dict(title="Receipt", feature=dict(title="Pay", summary="Confirm payment."))
+        for a, b in ((x, y),(y, x)):
+            visible = {}
+            pack.feature(a, visible)
+            pack.feature(b, visible)
+            self.assertEqual(set(visible), {"pay", "checkout"})
+            with self.assertRaises(ValueError):
+                pack.feature(dict(title="Pay"), visible)
 
     def test_output_parent_links(self):
         self.stub("D03")

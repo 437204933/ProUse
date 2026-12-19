@@ -3,11 +3,13 @@
 use crate::compare::{Comparison, decode};
 use crate::scope::Scope;
 use anyhow::{Context, Result, bail, ensure};
+use rustix::fs::{CWD, Mode as OpenMode, OFlags, openat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs,
+    fs::{self, File},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -153,8 +155,17 @@ pub struct Plan {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Feature {
+    pub title: String,
+    pub summary: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Module {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature: Option<Feature>,
     pub title: String,
     #[serde(default)]
     pub purpose: String,
@@ -178,6 +189,8 @@ pub struct Module {
 pub struct Focus {
     pub id: String,
     pub file_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_file_ids: Vec<String>,
     pub question: String,
     #[serde(default)]
     pub rationale: String,
@@ -236,10 +249,23 @@ impl Module {
                 .iter()
                 .any(|f| f.target().is_none() || f.rationale.trim().is_empty())
     }
+    pub fn remove_check(&mut self, key: &str) -> Result<()> {
+        let index = self
+            .focus
+            .iter()
+            .position(|q| q.id == key)
+            .context("检查点已移除")?;
+        self.focus.remove(index);
+        self.pending = true;
+        Ok(())
+    }
     pub fn remove(&mut self, id: &str) {
         if self.contains(id) {
             self.file_ids.retain(|v| v != id);
             self.focus.retain(|q| q.file_id != id);
+            for q in &mut self.focus {
+                q.related_file_ids.retain(|other| other != id);
+            }
             self.shared_reasons.remove(id);
             self.pending = true;
         }
@@ -263,7 +289,38 @@ impl Coverage {
         self.owners.get(id).is_some_and(|v| v.len() > 1)
     }
 }
+pub fn display_name(name: &str) -> String {
+    icu_normalizer::ComposingNormalizer::new_nfkc()
+        .normalize(name)
+        .trim()
+        .to_uppercase()
+        .to_lowercase()
+}
+pub fn printable_line(s: &str) -> bool {
+    static FORBIDDEN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\x{2800}]").unwrap()
+    });
+    !FORBIDDEN.is_match(s) && !s.chars().any(|c| c.is_whitespace() && c != ' ')
+}
+
+pub fn valid_title(s: &str) -> bool {
+    s.trim() == s
+        && s.chars().count() <= 64
+        && s.chars().any(char::is_alphanumeric)
+        && printable_line(s)
+}
 impl Plan {
+    /// A legacy confirmation was made before stricter title rules existed.
+    /// Re-check coverage and structure, without renaming the user's work.
+    pub fn readable(&self, snap: &Snapshot) -> bool {
+        self.coverage(snap).missing.is_empty()
+            && !self.modules.is_empty()
+            && self.modules.iter().all(|m| {
+                !m.title.trim().is_empty()
+                    && !m.file_ids.is_empty()
+                    && matches!(m.importance.as_str(), "high" | "medium" | "low")
+            })
+    }
     pub fn group(&self, id: &str) -> Option<&Module> {
         self.modules.iter().find(|m| m.id == id)
     }
@@ -303,7 +360,9 @@ impl Plan {
                 |s: &str| out.push((m.id.clone(), format!("第 {} 组「{}」{s}", i + 1, name)));
             if name.is_empty() {
                 error("名称为空");
-            } else if !titles.insert(name.to_lowercase()) {
+            } else if !valid_title(&m.title) {
+                error("请用 1 到 64 个字符的单行名称，包含文字或数字");
+            } else if !titles.insert(display_name(name)) {
                 error("与其他模块重名");
             }
             if m.file_ids.is_empty() {
@@ -315,9 +374,36 @@ impl Plan {
         }
         out
     }
+    /// Reject malformed check identities before any normalization for a new
+    /// or adoptable plan. Stale previews and old on-disk state remain repairable.
+    pub(crate) fn check_incoming(&self) -> Result<()> {
+        for m in &self.modules {
+            let members: HashSet<_> = m.file_ids.iter().collect();
+            let mut ids = HashSet::new();
+            for q in &m.focus {
+                ensure!(
+                    safe_id(&q.id) && ids.insert(&q.id),
+                    "「{}」检查点编号重复或无效",
+                    m.title
+                );
+                ensure!(
+                    !q.question.trim().is_empty(),
+                    "「{}」检查点问题为空",
+                    m.title
+                );
+                ensure!(
+                    members.contains(&q.file_id),
+                    "「{}」检查点文件不在当前分组",
+                    m.title
+                );
+            }
+        }
+        Ok(())
+    }
     pub fn validate_refs(&mut self, snap: &Snapshot) -> Result<()> {
         let mut ids = HashSet::new();
         let mut sources = HashSet::new();
+        let mut outcomes = BTreeMap::new();
         for s in &self.sources {
             ensure!(
                 safe_id(&s.id) && sources.insert(s.id.clone()),
@@ -329,6 +415,34 @@ impl Plan {
                 safe_id(&m.id) && ids.insert(m.id.clone()),
                 "模块 ID 重复或无效"
             );
+            if let Some(feature) = &m.feature {
+                for (value, bound) in [(&feature.title, 64), (&feature.summary, 160)] {
+                    ensure!(
+                        value.trim() == value
+                            && value.chars().any(char::is_alphanumeric)
+                            && printable_line(value)
+                            && value.chars().count() <= bound,
+                        "功能名称或描述无效"
+                    );
+                }
+                let name = display_name(&feature.title);
+                ensure!(
+                    outcomes
+                        .entry(name)
+                        .or_insert(Some(feature.clone()))
+                        .as_ref()
+                        == Some(feature),
+                    "功能名称重复或同一功能有多个描述"
+                );
+            } else {
+                ensure!(
+                    outcomes
+                        .entry(display_name(&m.title))
+                        .or_insert(None)
+                        .is_none(),
+                    "独立模块与已有主功能重名"
+                );
+            }
             let mut seen = HashSet::new();
             for id in &m.file_ids {
                 ensure!(snap.file(id).is_some(), "「{}」引用了未知文件", m.title);
@@ -352,10 +466,19 @@ impl Plan {
                 m.pending = true;
             }
             for q in &mut m.focus {
+                let mut others = HashSet::new();
+                ensure!(
+                    q.related_file_ids
+                        .iter()
+                        .all(|id| seen.contains(id) && id != &q.file_id && others.insert(id)),
+                    "检查点关联文件重复或超出分组"
+                );
                 if !snap.valid(q) {
-                    q.line = None;
-                    q.side = None;
-                    q.symbol = None;
+                    if q.line.is_some() || q.side.is_some() {
+                        q.line = None;
+                        q.side = None;
+                        q.symbol = None;
+                    }
                     m.pending = true;
                 }
             }
@@ -494,13 +617,50 @@ pub fn checked_dir(path: &Path) -> Result<()> {
     );
     Ok(())
 }
+pub(crate) const MAX_SOURCE: u64 = 8 * 1024 * 1024;
+
+pub(crate) fn open_dir(path: &Path) -> Result<File> {
+    Ok(File::from(openat(
+        CWD,
+        path,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OpenMode::empty(),
+    )?))
+}
+
+pub(crate) fn open_regular(parent: &File, name: &str) -> Result<File> {
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::from(openat(parent, name, flags, OpenMode::empty())?);
+    ensure!(file.metadata()?.is_file(), "仅支持普通文件");
+    Ok(file)
+}
+
+pub(crate) fn read_source(file: File) -> Result<Vec<u8>> {
+    let n = file.metadata()?.len();
+    ensure!(n <= MAX_SOURCE, "代码预览仅支持不大于 8 MiB 的文件");
+    let mut data = Vec::with_capacity(n as usize);
+    file.take(MAX_SOURCE + 1).read_to_end(&mut data)?;
+    ensure!(data.len() as u64 <= MAX_SOURCE, "文件过大");
+    Ok(data)
+}
+
 pub fn read_blob(root: &Path, h: &str) -> Result<Vec<u8>> {
+    blob(root, h, false)
+}
+
+/// Full diff rendering has its own large-file handling. Navigation is bounded
+/// separately so preview and search never buffer large binary payloads.
+pub(crate) fn blob(root: &Path, h: &str, bounded: bool) -> Result<Vec<u8>> {
     ensure!(is_digest(h), "无效的内容引用");
-    let dir = root.join("blobs");
-    checked_dir(&dir)?;
-    let path = dir.join(h);
-    checked_file(&path)?;
-    let bytes = fs::read(&path).context("读取内容失败")?;
+    let dir = open_dir(&root.join("blobs"))?;
+    let mut file = open_regular(&dir, h).context("读取内容失败")?;
+    let bytes = if bounded {
+        read_source(file)?
+    } else {
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        data
+    };
     if digest(&bytes) != h {
         bail!("SHA-256 与快照不符");
     }

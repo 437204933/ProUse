@@ -214,7 +214,22 @@ impl Reader {
                         .p_3()
                         .border_t_1()
                         .border_color(p.line)
-                        .child(label("勾选多个模块后可合并", p.faint, 12.))
+                        .child(
+                            row()
+                                .child(label("选择模块后归入同一功能", p.faint, 12.))
+                                .child(spacer())
+                                .child(self.btn(
+                                    "feature-editor",
+                                    "归入功能",
+                                    if count > 0 {
+                                        Kind::Link
+                                    } else {
+                                        Kind::Disabled
+                                    },
+                                    cx,
+                                    |v, w, cx| v.feature_form(w, cx),
+                                )),
+                        )
                         .child(
                             row()
                                 .gap_2()
@@ -493,6 +508,8 @@ impl Reader {
             }
             for (i, q) in focus {
                 let id = q.file_id.clone();
+                let edit_key = q.id.clone();
+                let delete_key = q.id.clone();
                 let name = self.snap().file(&id).map_or("", FileEntry::path);
                 body = body.child(
                     row()
@@ -515,7 +532,7 @@ impl Reader {
                                 "修改",
                                 Kind::Link,
                                 cx,
-                                move |v, w, cx| v.focus_form(&id, Some(i), w, cx),
+                                move |v, w, cx| v.focus_form(&id, Some(&edit_key), w, cx),
                             ))
                             .child(self.btn(
                                 ("delete-hint", i),
@@ -526,9 +543,7 @@ impl Reader {
                                     let m = v.session().selected.clone();
                                     v.edit(cx, |p| {
                                         let group = p.group_mut(&m).context("找不到该模块")?;
-                                        group.focus.remove(i);
-                                        group.pending = true;
-                                        Ok(())
+                                        group.remove_check(&delete_key)
                                     });
                                 },
                             ))
@@ -572,6 +587,143 @@ impl Reader {
     }
 
     pub(super) fn preview(&self, cx: &Context<Self>) -> Div {
+        if self.editing {
+            return self.editor(cx);
+        }
+        let p = self.p;
+        let s = self.session();
+        let list = features(&s.draft, self.scope());
+        let flat = list.is_empty() && s.draft.prefer_flat;
+        let ready = !list.is_empty() && s.draft.errors(self.snap()).is_empty();
+        let mut content = col()
+            .w_full()
+            .max_w(px(780.))
+            .px_6()
+            .py_5()
+            .flex_none()
+            .child(
+                row()
+                    .gap_3()
+                    .mb_3()
+                    .child(strong("方案预览", p.text, 23.))
+                    .child(label(format!("{} 个功能点", list.len()), p.weak, 13.))
+                    .child(spacer())
+                    .when(!s.draft.open_questions.is_empty(), |el| {
+                        el.child(self.btn(
+                            "questions",
+                            "待确认事项",
+                            Kind::Link,
+                            cx,
+                            |v, _, _| v.dialog(Dialog::Sources),
+                        ))
+                    }),
+            );
+        for (index, item) in list.iter().enumerate() {
+            content = content.child(
+                row()
+                    .items_start()
+                    .py_3()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(p.line)
+                    .child(
+                        strong(format!("{:02}", index + 1), p.accent, 13.)
+                            .font_family("Menlo")
+                            .line_height(px(23.))
+                            .flex_none(),
+                    )
+                    .child(
+                        col()
+                            .flex_1()
+                            .gap_1()
+                            .child(strong(item.title.clone(), p.text, 16.).line_height(px(23.)))
+                            .when(
+                                item.summary.chars().any(char::is_alphanumeric)
+                                    && item.summary.trim_end_matches('。') != item.title,
+                                |el| {
+                                    el.child(
+                                        label(item.summary.clone(), p.weak, 14.)
+                                            .line_height(px(21.)),
+                                    )
+                                },
+                            ),
+                    ),
+            );
+        }
+        if !ready {
+            content = content.child(
+                label(
+                    if flat {
+                        "此草案未拆分功能，可直接开始阅读。"
+                    } else {
+                        "方案还有待补充的内容。可以调整方案或直接按文件阅读。"
+                    },
+                    p.weak,
+                    14.,
+                )
+                .mt_3(),
+            );
+        }
+        col()
+            .flex_1()
+            .child(
+                col()
+                    .id("plan-preview")
+                    .flex_1()
+                    .items_center()
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .child(
+                row()
+                    .flex_none()
+                    .h(px(64.))
+                    .justify_center()
+                    .border_t_1()
+                    .border_color(p.line)
+                    .child(
+                        row()
+                            .w_full()
+                            .max_w(px(780.))
+                            .px_6()
+                            .gap_3()
+                            .child(self.btn(
+                                "editor",
+                                "调整方案",
+                                Kind::Quiet,
+                                cx,
+                                |v, _, _| v.editing = true,
+                            ))
+                            .when(s.cancel_available(), |el| {
+                                el.child(self.btn(
+                                    "cancel-edit",
+                                    "取消调整",
+                                    Kind::Quiet,
+                                    cx,
+                                    |v, w, cx| v.switch(w, cx, Session::cancel),
+                                ))
+                            })
+                            .child(spacer())
+                            .child(self.btn(
+                                "flat",
+                                "按文件阅读",
+                                if ready { Kind::Quiet } else { Kind::Primary },
+                                cx,
+                                |v, w, cx| v.switch(w, cx, Session::flat),
+                            ))
+                            .when(ready, |el| {
+                                el.child(self.btn(
+                                    "confirm",
+                                    "开始阅读",
+                                    Kind::Primary,
+                                    cx,
+                                    |v, w, cx| v.confirm(w, cx),
+                                ))
+                            }),
+                    ),
+            )
+    }
+    fn editor(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
         let s = self.session();
         let scope = self.scope();

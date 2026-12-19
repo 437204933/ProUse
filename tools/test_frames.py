@@ -80,7 +80,32 @@ def main():
                 cwd=ROOT,
                 check=True,
             )
+    # Private fixture. Never operate on a real workspace.
+    import tempfile
+    from samples import create_workspace, sample, pack
+
+    project = Path(tempfile.mkdtemp(dir=BASE.parent, prefix="frame-project-")) / "market"
+    create_workspace(project)
+    spec, data = sample("workspace")
+    deep = project / "web/apps/market/modules/search/components/controls/inputs/options/shared"
+    deep.mkdir(parents=True)
+    (deep / "deeply-nested-long-component.ts").write_text("export const description = 'ready';\n")
+    (project / ".gitignore").write_text("archive/\n")
+    (project / "archive").mkdir()
+    (project / "archive/skip.ts").write_text("const workspaceOnly = false;\n")
+    (project / ".env").write_text("workspaceOnly=ignored\n")
     BASE.mkdir(exist_ok=True, parents=True)
+    # An unrelated web manifest must not mask the workspace draft picker.
+    bare = project.parent / "unprepared"
+    bare.mkdir()
+    (bare / "manifest.json").write_text("{}")
+    multi = project.parent / "multiple"
+    multi.mkdir()
+    pack.build(spec, data, multi / ".prouse" / "search")
+    spec2, data2 = sample("scope")
+    pack.build(spec2, data2, multi / ".prouse" / "filters")
+    (multi / ".prouse" / "incomplete").mkdir()
+    update(BASE / "fixture-path", str(project))
     # Ask Cargo which dependency it actually resolved, including alternate registries.
     host = subprocess.check_output(["rustc", "-vV"], text=True).split("host: ")[1].splitlines()[0]
     metadata = subprocess.run(
@@ -168,7 +193,12 @@ def main():
         check=True,
     )
     binary = BASE / "capture"
-    shutil.copy2(target / "debug/prouse", binary)
+    # Replacing the inode also replaces macOS's cached code signature.
+    # In-place rewrites can leave taskgated rejecting a valid newer build.
+    with tempfile.TemporaryDirectory(dir=BASE) as staging:
+        staged = Path(staging) / binary.name
+        shutil.copy2(target / "debug/prouse", staged)
+        staged.replace(binary)
     if "--build" not in sys.argv:
         subprocess.run([str(binary), "--verify", "--frames"], cwd=ROOT, check=True, timeout=120)
 
