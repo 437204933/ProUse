@@ -162,6 +162,9 @@ pub fn run() {
         cx.bind_keys([
             KeyBinding::new("cmd-f", crate::Find, None),
             KeyBinding::new("cmd-shift-f", crate::FindCode, None),
+            KeyBinding::new("cmd-shift-p", crate::Palette, None),
+            KeyBinding::new("cmd-b", crate::ToggleSidebar, None),
+            KeyBinding::new("cmd-shift-enter", crate::ToggleZen, None),
         ]);
         let mut reader = None;
         let compact = cfg!(reader_test_frames) && std::env::var_os("READER_TEST_NARROW").is_some();
@@ -180,7 +183,7 @@ pub fn run() {
                     ..Default::default()
                 },
                 |w, cx| {
-                    let r = cx.new(|cx| Reader::new(store, w, cx));
+                    let r = cx.new(|cx| Reader::new(store, false, w, cx));
                     reader = Some(r.clone());
                     cx.new(|cx| Root::new(r, w, cx))
                 },

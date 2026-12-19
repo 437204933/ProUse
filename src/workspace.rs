@@ -484,6 +484,62 @@ impl Workspace {
         );
         read_relative(&self.handle, path)
     }
+
+    /// On-demand, read-only access for resolved `node_modules` entries (including
+    /// pnpm internal links). Strictly confined within the bound workspace root.
+    pub fn read_package_file(&self, path: &str) -> Result<Vec<u8>> {
+        let canonical = self.checked_package_file(path)?;
+        let file = File::open(&canonical)?;
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "目标不是普通文件");
+        ensure!(
+            meta.len() <= crate::model::MAX_SOURCE as u64,
+            "文件超过 8 MiB"
+        );
+        read_source(file)
+    }
+
+    pub fn package_file_exists(&self, path: &str) -> bool {
+        self.checked_package_file(path).is_ok()
+    }
+
+    fn checked_package_file(&self, path: &str) -> Result<PathBuf> {
+        ensure!(
+            relative(path) && is_package_path(path),
+            "仅允许读取工作区内的 node_modules 依赖文件"
+        );
+        ensure!(
+            path.split('/').count() <= 128
+                && path
+                    .rsplit('/')
+                    .enumerate()
+                    .all(|(n, seg)| {
+                        let lower = seg.to_lowercase();
+                        if n == 0 {
+                            !seg.starts_with('.') && allowed(&lower, false)
+                        } else {
+                            // Allow `.pnpm` inside `node_modules`, disallow secret dirs.
+                            lower == ".pnpm"
+                                || (!seg.starts_with('.') && allowed(&lower, true))
+                                || lower == "node_modules"
+                        }
+                    }),
+            "依赖文件路径被忽略"
+        );
+        let candidate = self.root.join(path);
+        let canonical = candidate.canonicalize().context("找不到依赖文件")?;
+        ensure!(canonical.starts_with(&self.root), "依赖文件越出工作区");
+        let meta = fs::metadata(&canonical)?;
+        ensure!(
+            meta.is_file() && meta.len() <= crate::model::MAX_SOURCE as u64,
+            "依赖文件不可读或过大"
+        );
+        Ok(canonical)
+    }
+}
+
+pub(crate) fn is_package_path(path: &str) -> bool {
+    path.split('/').any(|seg| seg == "node_modules")
 }
 
 /// Explicit snapshot references need no repository scan. They can only

@@ -1,6 +1,6 @@
 //! One explorer for feature, checkpoint and whole-project views. No synthetic
 //! directories or duplicate leaves for shared file IDs.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, Default)]
 pub struct FileTree {
@@ -65,6 +65,97 @@ impl FileTree {
         let mut out = vec![];
         self.flatten(&mut out, 0, "", query, state);
         out
+    }
+    /// Collapse every directory whose descendant leaves are all tracked review
+    /// files and every one is present in `read`. Directories with no tracked
+    /// files or containing untracked workspace entries are left untouched.
+    pub fn collapse_completed(&self, state: &mut Folders, read: &BTreeSet<String>) {
+        self.collapse_subtree("", state, read);
+    }
+    /// Collapse only ancestors of `file_path` that are now completely read,
+    /// leaving manually re-opened sibling folders untouched.
+    pub fn collapse_ancestors_if_read(
+        &self,
+        file_path: &str,
+        state: &mut Folders,
+        read: &BTreeSet<String>,
+    ) {
+        let mut ancestors: Vec<&str> = file_path
+            .match_indices('/')
+            .map(|(i, _)| &file_path[..i])
+            .collect();
+        ancestors.reverse();
+        for dir in ancestors {
+            let Some(node) = self.subtree(dir) else {
+                break;
+            };
+            if node.all_tracked_read(read) == Some(true) {
+                state.toggle(dir, false);
+            } else {
+                break;
+            }
+        }
+    }
+    fn subtree(&self, path: &str) -> Option<&FileTree> {
+        let mut cur = self;
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            cur = cur.directories.get(seg)?;
+        }
+        Some(cur)
+    }
+    fn all_tracked_read(&self, read: &BTreeSet<String>) -> Option<bool> {
+        let mut has_tracked = false;
+        let mut all_read = true;
+        for child in self.directories.values() {
+            if let Some(sub) = child.all_tracked_read(read) {
+                has_tracked = true;
+                all_read &= sub;
+            }
+        }
+        for id in self.files.values() {
+            match id {
+                Some(file_id) => {
+                    has_tracked = true;
+                    if !read.contains(file_id) {
+                        all_read = false;
+                    }
+                }
+                None => return Some(false),
+            }
+        }
+        has_tracked.then_some(all_read)
+    }
+    fn collapse_subtree(
+        &self,
+        prefix: &str,
+        state: &mut Folders,
+        read: &BTreeSet<String>,
+    ) -> Option<bool> {
+        let mut has_tracked = false;
+        let mut all_read = true;
+        for (dir, child) in &self.directories {
+            let path = format!("{prefix}{dir}");
+            if let Some(sub) = child.collapse_subtree(&format!("{path}/"), state, read) {
+                has_tracked = true;
+                if sub {
+                    state.toggle(&path, false);
+                } else {
+                    all_read = false;
+                }
+            }
+        }
+        for id in self.files.values() {
+            match id {
+                Some(file_id) => {
+                    has_tracked = true;
+                    if !read.contains(file_id) {
+                        all_read = false;
+                    }
+                }
+                None => all_read = false,
+            }
+        }
+        has_tracked.then_some(all_read)
     }
     fn flatten(
         &self,
@@ -151,5 +242,38 @@ mod tests {
         );
         f.toggle("ui", false);
         assert_eq!(tree.rows(&f, "").len(), 2);
+    }
+
+    #[test]
+    fn auto_collapses_only_fully_read_tracked_folders() {
+        let mut tree = FileTree::default();
+        let mut folders = Folders::default();
+        folders.reset(true);
+        tree.insert("src/a/sub/one.ts", Some("1".into()));
+        tree.insert("src/a/two.ts", Some("2".into()));
+        tree.insert("src/b/three.ts", Some("3".into()));
+        tree.insert("src/b/untracked.ts", None);
+        let mut read = BTreeSet::new();
+        read.insert("1".into());
+        tree.collapse_ancestors_if_read("src/a/sub/one.ts", &mut folders, &read);
+        let rows = tree.rows(&folders, "");
+        let state_of = |p: &str| rows.iter().find(|e| e.path == p).and_then(|e| e.folder);
+        assert_eq!(state_of("src/a/sub"), Some(false));
+        assert_eq!(state_of("src/a"), Some(true));
+        // Re-opening a completed folder must survive marking an unrelated sibling.
+        folders.toggle("src/a/sub", true);
+        read.insert("3".into());
+        tree.collapse_ancestors_if_read("src/b/three.ts", &mut folders, &read);
+        let rows = tree.rows(&folders, "");
+        let state_of = |p: &str| rows.iter().find(|e| e.path == p).and_then(|e| e.folder);
+        assert_eq!(state_of("src/a/sub"), Some(true));
+        assert_eq!(state_of("src/b"), Some(true));
+        // Marking the final tracked file in `src/a` collapses `src/a` too.
+        read.insert("2".into());
+        tree.collapse_ancestors_if_read("src/a/two.ts", &mut folders, &read);
+        let rows = tree.rows(&folders, "");
+        let state_of = |p: &str| rows.iter().find(|e| e.path == p).and_then(|e| e.folder);
+        assert_eq!(state_of("src/a"), Some(false));
+        assert_eq!(state_of("src"), Some(true));
     }
 }

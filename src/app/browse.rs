@@ -32,7 +32,7 @@ impl Drop for Pending {
 struct Peek {
     link: Link,
     point: Point<Pixels>,
-    dest: Location,
+    dest: Option<Location>,
     first: usize,
     lines: Vec<String>,
     count: usize,
@@ -48,6 +48,8 @@ pub(super) struct Browse {
     choices: Vec<Location>,
     pub(super) history: Vec<(Location, Entity<CodeView>)>,
     pub(super) field: Entity<InputState>,
+    pub(super) path_field: Entity<InputState>,
+    path_guard: std::rc::Rc<std::cell::Cell<bool>>,
     search_at: Option<usize>,
     origin: Origin,
     sensitive: bool,
@@ -68,6 +70,9 @@ impl Browse {
             }
         })
         .detach();
+        let path_guard = std::rc::Rc::new(std::cell::Cell::new(false));
+        let allow_path = path_guard.clone();
+        let path_field = cx.new(|cx| InputState::new(w, cx).validate(move |_, _| allow_path.get()));
         Self {
             catalog: Arc::default(),
             scan: Pending::default(),
@@ -78,6 +83,8 @@ impl Browse {
             choices: vec![],
             history: vec![],
             field,
+            path_field,
+            path_guard,
             search_at: None,
             origin: Origin::After,
             sensitive: false,
@@ -111,7 +118,11 @@ impl Browse {
     }
     #[cfg(reader_test_frames)]
     pub(super) fn previewed(&self) -> Option<&Location> {
-        self.peek.as_ref().map(|peek| &peek.dest)
+        self.peek.as_ref().and_then(|peek| peek.dest.as_ref())
+    }
+    #[cfg(reader_test_frames)]
+    pub(super) fn peek_open(&self) -> bool {
+        self.peek.is_some()
     }
     #[cfg(reader_test_frames)]
     pub(super) fn found_count(&self) -> Option<usize> {
@@ -122,6 +133,11 @@ impl Browse {
     }
     pub(super) fn show_results(&self) -> bool {
         self.search_at == Some(self.history.len())
+    }
+    pub(super) fn dismiss_peek(&mut self) -> bool {
+        let had = self.peek.is_some();
+        self.leave();
+        had
     }
     pub(super) fn back(&mut self) -> bool {
         self.leave();
@@ -182,7 +198,7 @@ impl Reader {
         self.browse.leave();
         self.explorer.invalidate();
         let Some(path) = root else {
-            Arc::make_mut(&mut self.browse.catalog).workspace = None;
+            Arc::make_mut(&mut self.browse.catalog).set_workspace(None);
             self.browse.origin = Origin::After;
             return;
         };
@@ -204,7 +220,7 @@ impl Reader {
                             v.state().workspace = Some(index.root.clone());
                             v.persist(cx);
                         }
-                        Arc::make_mut(&mut v.browse.catalog).workspace = Some(Arc::new(index));
+                        Arc::make_mut(&mut v.browse.catalog).set_workspace(Some(Arc::new(index)));
                         v.explorer.invalidate();
                         if v.browse.search_at.is_none() || v.browse.origin == Origin::Workspace {
                             v.browse.origin = Origin::Workspace;
@@ -249,8 +265,8 @@ impl Reader {
                 return;
             }
             match e {
-                Inspect::Hover(link, point) => v.locate(link.clone(), Some(*point), cx),
-                Inspect::Follow(link) => v.locate(link.clone(), None, cx),
+                Inspect::Hover(link, point) => v.locate(link.clone(), Some(*point), false, cx),
+                Inspect::Follow(link) => v.locate(link.clone(), None, true, cx),
                 Inspect::Open(loc) => v.open_source(loc.clone(), 0, cx),
                 Inspect::Leave => v.browse.leave(),
             }
@@ -265,7 +281,13 @@ impl Reader {
         })
         .detach();
     }
-    fn locate(&mut self, link: Link, at: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+    fn locate(
+        &mut self,
+        link: Link,
+        at: Option<Point<Pixels>>,
+        immediate: bool,
+        cx: &mut Context<Self>,
+    ) {
         // A re-export through an unchanged workspace file can be edited even
         // if both endpoints are snapshots. Reuse only a fully offline lookup.
         if at.is_none()
@@ -274,8 +296,9 @@ impl Reader {
             && !peek.limited
             && self.browse.catalog.workspace.is_none()
             && peek.link == link
+            && let Some(dest) = peek.dest
         {
-            self.open_source(peek.dest, 0, cx);
+            self.open_source(dest, 0, cx);
             return;
         }
         self.browse.leave();
@@ -292,7 +315,7 @@ impl Reader {
         let term = link.token.text.clone();
         let origin = link.source.version;
         let job = cx.background_executor().spawn(async move {
-            if at.is_some() {
+            if at.is_some() && !immediate {
                 Timer::after(Duration::from_millis(145)).await;
             }
             if cancel.load(Ordering::Relaxed) {
@@ -301,14 +324,27 @@ impl Reader {
             let mut preview = prouse::navigation::DefinitionPreview::default();
             let points = catalog.definitions(&link, &cancel, at.map(|_| &mut preview));
             let peek = at.and_then(|point| {
-                let dest = points.first()?.clone();
-                if preview.first == 0 || cancel.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let Some(dest) = points.first().cloned() else {
+                    return immediate.then_some(Peek {
+                        link,
+                        point,
+                        dest: None,
+                        first: 0,
+                        lines: vec![],
+                        count: 0,
+                        limited: preview.limited,
+                    });
+                };
+                if preview.first == 0 {
                     return None;
                 }
                 Some(Peek {
                     link,
                     point,
-                    dest,
+                    dest: Some(dest),
                     first: preview.first,
                     lines: preview.lines,
                     count: points.len(),
@@ -363,47 +399,67 @@ impl Reader {
         let job = cx
             .background_executor()
             .spawn(async move { catalog.read(&source).map(prouse::code::SourceText::prepare) });
+        let handle = self.window;
         cx.spawn(async move |v, cx| {
             let result = job.await;
-            let _ = v.update(cx, |v, cx| {
-                if flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                v.browse.jump.stop();
-                match result {
-                    Ok(text) => {
-                        let (font, dark) = (v.session().font, v.session().dark);
-                        let view =
-                            cx.new(|cx| CodeView::source(text, &loc, len, font as f32, dark, cx));
-                        v.watch_code(&view, cx);
-                        v.browse.choices.clear();
-                        const HISTORY_BUDGET: usize = 48 * 1024 * 1024;
-                        let mut bytes = view.read(cx).document_size()
-                            + v.browse
-                                .history
-                                .iter()
-                                .map(|(_, view)| view.read(cx).document_size())
-                                .sum::<usize>();
-                        while !v.browse.history.is_empty()
-                            && (v.browse.history.len() >= 12 || bytes > HISTORY_BUDGET)
-                        {
-                            bytes = bytes
-                                .saturating_sub(v.browse.history[0].1.read(cx).document_size());
-                            v.browse.history.remove(0);
-                            v.browse.search_at =
-                                v.browse.search_at.map(|pos| pos.saturating_sub(1));
-                        }
-                        v.browse.history.push((loc, view));
+            let _ = handle.update(cx, |_, window, cx| {
+                v.update(cx, |v, cx| {
+                    if flag.load(Ordering::Relaxed) {
+                        return;
                     }
-                    Err(e) => v.toast(format!("无法预览 · {e:#}"), cx),
-                }
-                cx.notify();
+                    v.browse.jump.stop();
+                    match result {
+                        Ok(text) => {
+                            let (font, dark) = (v.session().font, v.session().dark);
+                            let view = cx
+                                .new(|cx| CodeView::source(text, &loc, len, font as f32, dark, cx));
+                            v.watch_code(&view, cx);
+                            v.browse.choices.clear();
+                            const HISTORY_BUDGET: usize = 48 * 1024 * 1024;
+                            let mut bytes = view.read(cx).document_size()
+                                + v.browse
+                                    .history
+                                    .iter()
+                                    .map(|(_, view)| view.read(cx).document_size())
+                                    .sum::<usize>();
+                            while !v.browse.history.is_empty()
+                                && (v.browse.history.len() >= 12 || bytes > HISTORY_BUDGET)
+                            {
+                                bytes = bytes
+                                    .saturating_sub(v.browse.history[0].1.read(cx).document_size());
+                                v.browse.history.remove(0);
+                                v.browse.search_at =
+                                    v.browse.search_at.map(|pos| pos.saturating_sub(1));
+                            }
+                            v.browse.history.push((loc, view));
+                            v.sync_source_path(window, cx);
+                        }
+                        Err(e) => v.toast(format!("无法预览 · {e:#}"), cx),
+                    }
+                    cx.notify();
+                })
             });
         })
         .detach();
         cx.notify();
     }
+    pub(super) fn sync_source_path(&self, w: &mut Window, cx: &mut Context<Self>) {
+        let desired = self
+            .browse
+            .history
+            .last()
+            .map(|(loc, _)| format!("{}:{}", loc.source.path, loc.line))
+            .unwrap_or_default();
+        if self.browse.path_field.read(cx).value().as_ref() != desired.as_str() {
+            self.browse.path_guard.set(true);
+            self.browse
+                .path_field
+                .update(cx, |field, cx| field.set_value(desired, w, cx));
+            self.browse.path_guard.set(false);
+        }
+    }
     pub(super) fn restore_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.sync_source_path(w, cx);
         if self.browse.show_results() {
             self.browse.field.update(cx, |field, cx| field.focus(w, cx));
         } else {
@@ -469,7 +525,7 @@ impl Reader {
 }
 
 impl Reader {
-    pub(super) fn peek(&self, w: &Window) -> Option<Stateful<Div>> {
+    pub(super) fn peek(&self, w: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
         if self.dialog.is_some() {
             return None;
         }
@@ -481,28 +537,94 @@ impl Reader {
         let right = width - self.explorer_width(width) - 12.;
         let size = (right - min_left).clamp(300., 620.);
         let top = f32::from(item.point.y);
-        let extent = 52. + item.lines.len() as f32 * 19.;
+        let row_count = item.lines.len().max(1);
+        let extent = if item.dest.is_some() {
+            52. + row_count as f32 * 19.
+        } else {
+            46.
+        };
         let top = if top + extent + 24. < height {
             top + 19.
         } else {
             (top - extent - 18.).max(4.)
         };
         let left = (f32::from(item.point.x) - 75.).clamp(min_left, (right - size).max(min_left));
-        let loc = &item.dest;
+        let link = item.link.clone();
+        let card = col()
+            .id("peek-source")
+            .absolute()
+            .occlude()
+            .left(px(left))
+            .top(px(top))
+            .w(px(size))
+            .bg(p.canvas)
+            .border_1()
+            .border_color(p.line)
+            .rounded_lg()
+            .shadow_lg()
+            .overflow_hidden()
+            .py_2()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let Some(loc) = &item.dest else {
+            return Some(
+                card.child(
+                    row()
+                        .gap_2()
+                        .px_3()
+                        .child(
+                            strong(item.link.token.text.clone(), p.text, 12.)
+                                .flex_none()
+                                .max_w(px(220.))
+                                .truncate(),
+                        )
+                        .child(
+                            label(
+                                if item.limited {
+                                    "局部未找到定义"
+                                } else {
+                                    "未找到本地定义"
+                                },
+                                p.weak,
+                                12.,
+                            )
+                            .flex_1()
+                            .truncate(),
+                        )
+                        .when(self.browse.catalog.workspace.is_none(), |el| {
+                            el.child(self.btn(
+                                "peek-bind-workspace",
+                                "关联工作区",
+                                Kind::Link,
+                                cx,
+                                |v, _, cx| v.bind_workspace(cx),
+                            ))
+                        })
+                        .child(self.btn(
+                            "peek-search",
+                            "在项目中搜索",
+                            Kind::Link,
+                            cx,
+                            move |v, w, cx| {
+                                let term = link.token.text.clone();
+                                if let Some(code) = v.active_code().cloned() {
+                                    code.update(cx, |c, cx| c.clear_peek(cx));
+                                }
+                                v.search_panel(link.source.version, w, cx);
+                                if v.browse.field.read(cx).value().as_ref() == term.as_str() {
+                                    v.run_search(cx);
+                                } else {
+                                    v.browse
+                                        .field
+                                        .update(cx, |field, cx| field.set_value(term, w, cx));
+                                }
+                            },
+                        )),
+                ),
+            );
+        };
+        let jump_link = link.clone();
         Some(
-            col()
-                .id("peek-source")
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(size))
-                .bg(p.canvas)
-                .border_1()
-                .border_color(p.line)
-                .rounded_lg()
-                .shadow_lg()
-                .overflow_hidden()
-                .py_2()
+            card.cursor_pointer()
                 .child(
                     row()
                         .gap_2()
@@ -518,9 +640,9 @@ impl Reader {
                             if item.limited {
                                 "局部结果 · 点击查找全部".into()
                             } else if item.count > 1 {
-                                format!("{} 个定义", item.count)
+                                format!("{} 个定义 · 点击选择", item.count)
                             } else {
-                                "⌘ 点击跳转".into()
+                                "点击 / 双击跳转".into()
                             },
                             p.weak,
                             12.,
@@ -536,6 +658,14 @@ impl Reader {
                         .when(n == loc.line, |el| el.bg(p.accent_bg))
                         .child(label(n.to_string(), p.faint, 11.).w(px(39.)).text_right())
                         .child(label(line.clone(), p.text, 12.).flex_1().truncate())
+                }))
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    cx.stop_propagation();
+                    v.focus.focus(w);
+                    if let Some(code) = v.active_code().cloned() {
+                        code.update(cx, |c, cx| c.clear_peek(cx));
+                    }
+                    v.locate(jump_link.clone(), None, true, cx);
                 })),
         )
     }
@@ -560,11 +690,14 @@ impl Reader {
         if !b.choices.is_empty() {
             return Some(
                 shell
-                    .child(top.child(strong(
-                        format!("{} 个候选定义", b.choices.len()),
-                        p.text,
-                        14.,
-                    )))
+                    .child(
+                        top.child(
+                            strong(format!("{} 个候选定义", b.choices.len()), p.text, 14.)
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .when(self.zen, |el| el.child(self.exit_zen_button(cx))),
+                    )
                     .child(
                         col()
                             .id("choose-definition")
@@ -681,7 +814,8 @@ impl Reader {
                                 v.browse.sensitive = !v.browse.sensitive;
                                 v.run_search(cx);
                             },
-                        )),
+                        ))
+                        .when(self.zen, |el| el.child(self.exit_zen_button(cx))),
                     )
                     .child(filters)
                     .child(
@@ -752,15 +886,46 @@ impl Reader {
             );
         }
         let (loc, view) = b.history.last()?;
+        let full_path = format!("{}:{}", loc.source.path, loc.line);
+        let tip_path = full_path.clone();
+        let copy_path = full_path.clone();
         Some(
             shell
                 .child(
-                    top.child(badge(loc.source.origin.label(), p.accent)).child(
-                        strong(format!("{}:{}", loc.source.path, loc.line), p.text, 13.)
-                            .flex_1()
-                            .truncate(),
-                    ),
+                    top.child(badge(loc.source.origin.label(), p.accent))
+                        .child(
+                            div()
+                                .id("source-path")
+                                .flex_1()
+                                .min_w_0()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(13.))
+                                .text_color(p.text)
+                                .tooltip(move |w, cx| {
+                                    gpui_component::tooltip::Tooltip::new(format!(
+                                        "{tip_path}  ·  可选中复制"
+                                    ))
+                                    .build(w, cx)
+                                })
+                                .child(
+                                    Input::new(&b.path_field)
+                                        .appearance(false)
+                                        .bordered(false),
+                                ),
+                        )
+                        .child(
+                            self.btn("copy-source-path", "复制", Kind::Quiet, cx, move |v, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
+                                v.toast("已复制路径与行号", cx);
+                            })
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("复制完整路径与行号")
+                                    .build(w, cx)
+                            }),
+                        )
+                        .when(self.zen, |el| el.child(self.exit_zen_button(cx))),
                 )
+                .when(self.in_find_open, |el| el.child(self.find_bar(view, cx)))
                 .child(div().flex_1().min_h_0().child(view.clone())),
         )
     }

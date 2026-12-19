@@ -80,7 +80,7 @@ fn compact_name(name: &str, columns: usize) -> String {
 
 // Draw from a 16pt line grid so the affordances stay crisp on both themes.
 #[derive(Clone, Copy)]
-enum Glyph {
+pub(super) enum Glyph {
     Right,
     Down,
     Folder,
@@ -90,8 +90,11 @@ enum Glyph {
     Fold,
     Refresh,
     More,
+    Sidebar,
+    CollapseLeft,
+    Zen,
 }
-fn glyph(kind: Glyph, ink: Hsla) -> impl IntoElement {
+pub(super) fn glyph(kind: Glyph, ink: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -168,6 +171,27 @@ fn glyph(kind: Glyph, ink: Hsla) -> impl IntoElement {
                     pen.cubic_bezier_to(xy(13., 6.), xy(3., 1.5), xy(10.5, 0.3));
                     pen.move_to(xy(13.5, 8.5));
                     pen.cubic_bezier_to(xy(3., 10.), xy(13., 14.5), xy(5.5, 15.7));
+                }
+                Glyph::Sidebar => {
+                    line(&[
+                        (2., 3.),
+                        (14., 3.),
+                        (14., 13.),
+                        (2., 13.),
+                        (2., 3.),
+                    ]);
+                    line(&[(6., 3.), (6., 13.)]);
+                }
+                Glyph::CollapseLeft => {
+                    line(&[(2.5, 3.), (2.5, 13.)]);
+                    line(&[(13., 8.), (5.5, 8.)]);
+                    line(&[(8.8, 4.7), (5.5, 8.), (8.8, 11.3)]);
+                }
+                Glyph::Zen => {
+                    line(&[(2., 6.), (2., 2.), (6., 2.)]);
+                    line(&[(10., 2.), (14., 2.), (14., 6.)]);
+                    line(&[(14., 10.), (14., 14.), (10., 14.)]);
+                    line(&[(6., 14.), (2., 14.), (2., 10.)]);
                 }
             }
             if let Ok(path) = pen.build() {
@@ -258,15 +282,41 @@ impl Reader {
             self.explorer.reveal(path);
         }
     }
-    pub(super) fn prepare_tree(&mut self) {
+    pub(super) fn auto_collapse_for(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let paths: Vec<String> = ids
+            .iter()
+            .filter_map(|id| self.snap().file(id).map(|f| f.path().to_owned()))
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
         if self.explorer.tree.is_none() {
             self.explorer.tree = Some(self.build_tree());
+        }
+        let read = self.session().read_file_ids.clone();
+        if let Some(tree) = &self.explorer.tree {
+            for path in &paths {
+                tree.collapse_ancestors_if_read(path, &mut self.explorer.folders, &read);
+            }
+            self.explorer.dirty = true;
+            self.nav = None;
+        }
+    }
+    pub(super) fn prepare_tree(&mut self) {
+        if self.explorer.tree.is_none() {
+            let tree = self.build_tree();
             if !self.explorer.initialized {
                 self.explorer.initialized = true;
                 if self.session().mode == Mode::Modules && self.explorer.current.is_none() {
                     self.explorer.folders.reset(true);
                 }
+                let read = self.session().read_file_ids.clone();
+                tree.collapse_completed(&mut self.explorer.folders, &read);
             }
+            self.explorer.tree = Some(tree);
             self.explorer.dirty = true;
         }
         let ex = &mut self.explorer;
@@ -370,7 +420,7 @@ impl Reader {
         }
     }
     pub(super) fn sidebar_width(&self, w: f32) -> f32 {
-        if self.session().hidden {
+        if self.zen || self.session().hidden {
             return 0.;
         }
         let side = if w < 1000. && !self.session().sidebar_sized {
@@ -381,6 +431,9 @@ impl Reader {
         side.clamp(158., (w - 410. - 198.).clamp(158., 400.))
     }
     pub(super) fn explorer_width(&self, w: f32) -> f32 {
+        if self.zen {
+            return 0.;
+        }
         let max = (w - self.sidebar_width(w) - 410.).clamp(198., 520.);
         let right = if w < 1000. && !self.session().explorer_sized {
             225.

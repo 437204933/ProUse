@@ -5,102 +5,94 @@
 <p align="center"><strong>先看功能变化，再核对关键代码。</strong></p>
 
 <p align="center">
-  <a href="https://github.com/437204933/ProUse/releases/tag/v0.5.1">下载 macOS 版</a> ·
+  <strong>中文</strong> · <a href="README.en.md">English</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/437204933/ProUse/releases/latest">下载 macOS 版</a> ·
   <a href="docs/prouse/UI_SPEC.md">界面导览</a> ·
   <a href="skills/prouse/SKILL.md">分组技能</a> ·
+  <a href="CONTRIBUTING.md">参与贡献</a> ·
   <a href="docs/VERIFICATION.md">验证记录</a>
 </p>
 
-ProUse 帮你按需求审查一次代码改动。先用几句话了解这次改了什么，再从左侧选一个功能。中间看检查点和新旧对比，右侧只留下相关文件。读完一个勾一个，切换功能后照样知道还有哪些没看。
+ProUse 是一款面向 macOS 的只读代码评审阅读器。它先把一次改动整理成少量功能点与检查点，让你从业务行为进入代码：左侧选功能，中间看双栏 Diff 与缩略图，右侧只展示相关文件树。也支持直接打开任意本地文件夹，或从 Orca / Herdr 导入工作区，享受跨文件 TS/Monorepo 定义跳转与全库搜索。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/prouse/ui/05-diff-dark.png">
-  <img src="docs/prouse/ui/04-diff-light.png" alt="ProUse 的三栏界面，左侧选中搜索与结果浏览，中间对比两版代码，右侧按目录显示该功能的改动文件">
+  <img src="docs/prouse/ui/04-diff-light.png" alt="ProUse 三栏阅读界面：左侧功能点、中间双栏代码对比、右侧目录文件树">
 </picture>
+
+## 一键让 Agent 帮你安装
+
+把下面这段话直接复制发给你的 Coding Agent（如 Codex、Claude Code、Gemini CLI 等），它会自动帮你安装 `ProUse.app`、`prouse` 命令行和 `$prouse` 技能：
+
+```text
+请帮我安装 ProUse 和对应的 Agent 技能（仓库：https://github.com/437204933/ProUse）。
+1. 查看最新 GitHub Release，下载适用于 Apple Silicon 的 ProUse.app（放入 /Applications）和 prouse 命令（放入 ~/.local/bin/prouse 并 chmod +x）；若无法下载，则在本地克隆仓库并按 README 构建。
+2. 将仓库中的 skills/prouse 目录安装到我的 Agent Skills 目录，完成后验证 `which prouse` 并告诉我如何使用 `$prouse`。
+```
+
+装好之后，在任意代码仓库的 Agent 对话里复制下面这句话就能开始一次评审：
+
+```text
+$prouse 把 [CR 链接或版本范围] 按需求整理成少量功能点，每项写一句话，细节放进检查点。在当前项目的 .prouse/ 生成草稿并打开预览。保留只看功能改动，等我自己开始阅读。
+```
+
+> 应用首次启动时会打开中英双语的「新手引导」（支持随时在首页、「更多」或 `⌘⇧P` 中重开），内含上述 Prompt 的一键复制按钮和快捷键速查。
 
 ## 先试一分钟
 
-从 [0.5.1 发行页](https://github.com/437204933/ProUse/releases/tag/v0.5.1) 下载 Apple Silicon 版 ZIP，解压后打开 `ProUse.app`。应用采用本机临时签名，未经 Apple 公证。若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。使用示例无需网络、账号或 Agent。
+从 [GitHub Releases](https://github.com/437204933/ProUse/releases/latest) 下载 Apple Silicon 版 ZIP，解压后打开 `ProUse.app`。应用采用本机临时签名，未经 Apple 公证；若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
 
-1. 选「试读示例」。商品搜索案例有 3 个功能点，每个只有一句话简介。点「开始阅读」。
-2. 左边选「搜索与结果浏览」。右边会显示 6 个改动文件。点中间第一条检查点，文件树会缩小到搜索入口与历史记录两个文件，并定位到空输入的处理逻辑。
-3. 在代码上按住 ⌘，将鼠标停在 `recent` 上预览定义，点击跳转，按 Esc 逐层返回。拖动新旧代码间的线可改变宽度，双击恢复等宽。
-4. 在右侧勾选看完的文件。回到「全部文件」可以看到其他目录。按 ⌘⇧F 搜索 `workspaceOnly`，试着打开一个本次没有改动的文件。
+1. 在首页点「试读示例」。商品搜索案例包含 3 个功能点，每个只有一句话简介，点击「开始阅读」。
+2. 左侧选「搜索与结果浏览」，右侧会列出 6 个改动文件。点中间第一条检查点，文件树会缩小到搜索入口与历史记录两个文件，并定位到对应逻辑。
+3. 单击或双击变量（如 `recent`）会选中并高亮同屏出现位置；按住 `⌘` 悬停预览定义，`⌘` 点击跳转，`Esc` 或 `⌘[` 逐层返回。
+4. 拖动中间分隔线或右侧 Diff 缩略图快速浏览改动；在右侧勾选已读文件，文件夹内全部文件读完后会自动折叠。
 
-## 打开你的项目
+## 核心功能与快捷键
 
-把 CR 链接或确定的比较版本交给能读取代码的 Agent。已安装[分组技能](skills/prouse/SKILL.md)时，在项目对话里发这句话，替换方括号里的内容即可。
+| 功能 | 操作 / 快捷键 |
+|---|---|
+| 选中高亮 | 单击 / 双击变量，高亮双栏内所有同名出现（不误跳） |
+| 定义预览与跳转 | `⌘` + 悬停预览、`⌘` + 点击跳转（纯 Rust 解析 `tsconfig`/`jsconfig`、`paths`、`package.json` `exports`、Monorepo、`export *`、`super.`/实例方法与 `.vue`/`.san`/`.svelte` `<script>`） |
+| 跳转路径复制 | 顶部路径栏支持选中和一键复制 `path:line` |
+| 文件内查找 | `⌘F`（代码视图激活时，默认带入当前选中词，支持 `Aa` 大小写与 `↑/↓/Enter`） |
+| 全局代码搜索 | `⌘⇧F`（搜索工作区与快照源码，回车打开首项；`⌃⌘F` 留给 macOS 全屏） |
+| 筛选右侧文件树 | 树顶 `🔍` 按钮（焦点在树搜索框时也支持 `⌘F`） |
+| Diff 缩略图 | 双栏右侧竖条总览删改与高亮命中，支持点击和拖动定位 |
+| 收起功能点 / 禅模式 | `⌘B` 收起左侧功能点；`⌘⇧↩` 进入全屏看 Diff 禅模式（`Esc` 退出） |
+| 命令面板 | `⌘⇧P`（重开 ProUse、在终端打开工作区、复制 `prouse` 命令、导入 Orca / Herdr、新手引导、切换主题字号等） |
+| 文件夹直开模式 | `⌘O` 选无草稿文件夹直接浏览，或终端执行 `prouse --workspace .` |
+| 从 Orca / Herdr 导入 | 首页「从 Orca / Herdr 导入」、「更多」或 `⌘⇧P` 只读扫描本机 Orca 仓库/Worktree 与 Herdr 最近工作区/活跃终端 |
+| 已读自动折叠 | 某个文件夹内全部追踪文件标为已读后自动收起；共享文件同步计数，左侧功能点仅在全部读完时打勾 |
 
-> $prouse 把 [CR 链接或版本范围] 按需求整理成少量功能点，每项写一句话，细节放进检查点。在当前项目的 .prouse/ 生成草稿并打开预览。保留只看功能改动，等我自己开始阅读。
+## 终端入口与工作区轻量草稿
 
-在 ProUse 按 ⌘O 选项目目录。只有一份有效草稿时会直接打开，多份时可选择。没有草稿时，先请 Agent 准备，再点刷新。旧阅读包也能直接打开，选择含 `manifest.json` 和 `blobs/` 的目录即可。需要全库搜索时，通过右上角「更多」里的「关联工作区」选择对应的本地项目。
-
-**终端入口**　安装 `ProUse.app` 后，可从源码树根目录一次性链接 `tools/prouse`，确保 `~/.local/bin` 已加入 PATH。脚本会查找源码树的 `dist`、用户的「应用程序」和系统的「应用程序」。
+安装 `ProUse.app` 后，可一次性链接 `tools/prouse`（确保 `~/.local/bin` 在 `PATH` 中）：
 
 ```sh
 mkdir -p "$HOME/.local/bin"
 ln -s "$PWD/tools/prouse" "$HOME/.local/bin/prouse"
 ```
 
-发行页也附带同一份 `prouse` 脚本。使用下载版时把应用放进「应用程序」，把脚本放到 `~/.local/bin/prouse`，执行 `chmod +x "$HOME/.local/bin/prouse"`。两种安装方式任选其一。
+在项目根目录或子目录运行 `prouse` 会自动向上查找 `.prouse/` 草稿；运行 `prouse --workspace .`（或 `--folder`）可直接以只读文件夹模式浏览任意代码库。
 
-在项目根目录或子目录中执行 `prouse`。也可以指定 `prouse /path/to/project` 或 `prouse /path/to/project/.prouse/草稿名`。命令负责打开已有草稿。生成草稿由对话里的 `$prouse` 完成。
-
-### 工作区里保存了什么
-
-`.prouse/<草稿名>/manifest.json` 记录功能、检查点、相对路径和内容指纹。生成时会核对工作区文件与指定版本，内容相同就直接引用。比如新增文件都已在磁盘上时，一份清单就够了。比较两个不同版本时，磁盘里没有的旧内容会合并去重，保存到同目录的 `basis.bin`。超过轻量格式限制时自动写完整包。
-
-- 首次打开前请保留原工作区。路径内容变化且本机没有已核验副本时，应用会提示重新生成，避免误读其他版本。
-- 首次打开成功后，应用在本机保存已核验的两侧内容。切换分支后可以从「最近阅读」继续，手动勾选仍保留。
-- 不要只复制轻量清单。跨机器交付请用项目外的完整包。所有草稿都按源码的保密要求管理。生成器在 `.prouse/` 内添加局部忽略规则，不改根目录的 `.gitignore`。
+- `.prouse/<草稿名>/manifest.json` 只记录功能、检查点、相对路径与指纹；工作区中已有的文件直接复用，缺失的旧版本才写入同目录 `basis.bin`。
+- 首次打开校验通过后，本机 `~/Library/Application Support/ProUse/` 会保存只读副本与阅读进度，后续即使切换分支也能从「最近阅读」继续。
+- 生成器只在 `.prouse/` 内添加局部忽略规则，不修改项目根目录的 `.gitignore`。
 
 ## 只看功能改动
 
-新草稿默认隐藏测试和纯文档，按钮上显示隐藏数量。再点一次即可恢复，开关按快照保存。若全是测试或文档，选择「查看全部」。
-
-- 文件树、检查点、功能进度和批量勾选使用同一范围。只含测试或文档的功能会隐藏，共享文件在总数中只算一次。已关联的工作区仍可通过全库搜索查看原始源码。
-- 例如同一组有 `button.ts`、`button.spec.ts` 和 `README.md`。只看功能改动时勾选整组，进度变为 1/1。如果后两个文件原来未读，恢复全部后进度就是 1/3。
-- 规则按路径和文件名识别，包括常见的 `*.spec.ts(x)`、`*.test.js`、`*_test.go`、`test_*.py`、测试目录和 E2E 测试包，以及 Markdown、reStructuredText、AsciiDoc、README 等文档。测试目录中的辅助文件也会隐藏。`docs/` 下的源码、`api/spec/openapi.yaml` 这类接口定义、可能包含组件的 MDX 和用途不明的文本会保留。重命名时，任一侧可能是功能文件就保留整笔改动。
-- 这是文件级筛选。混合文件仍显示完整差异，原有模块说明保持原文。确认、校验、查看候选和交给 Skill 补充都保留完整方案。调整归属或撤销涉及隐藏文件的操作时，先恢复全部文件。若误判，可随时关闭开关。
-
-## 阅读和恢复
-
-| 你想做什么 | 操作 |
-|---|---|
-| 快速看完方案 | 预览只列功能和简述。选择「开始阅读」或「按文件阅读」。 |
-| 缩小范围 | 选功能看它的改动，选检查点看关联文件。点「概览」回到该功能，点「全部文件」查看项目。 |
-| 找文件和代码 | ⌘F 按路径查找。⌘⇧F 搜索工作区，也能切换到旧版或新版的改动文件。回车打开首项。 |
-| 跟踪实现 | ⌘ 悬停预览，⌘ 点击跳转。多个候选可选，找不到定义时退回文本搜索。Esc 或「返回」回到原处。 |
-| 调整布局 | 左右侧栏与新旧代码分隔线均可拖动，双击各自复位。主题和字号在「更多」中调整。 |
-| 记录进度 | 勾选文件或点「标为已读」。共享文件同步计数。左侧功能点只有在当前范围内的文件全部读完时才打勾，其余时候保持空框。打开、滚动和跳转都不自动标记。⌘Z 撤销。 |
-| 调整分组 | 点「调整方案」。恢复显示全部文件后可移动、拆分、合并、共享或归入同一功能。编辑时可撤销和重做。 |
-| 继续审查 | 从「最近阅读」重开。进度与只读副本在 `~/Library/Application Support/ProUse/`，调试版另用 `ProUse Dev`。 |
-
-工作区搜索按单行文本匹配，默认忽略大小写，可用 Aa 切换。每次最多显示 300 个匹配行。搜索与定义预览读取不超过 8 MiB 的 UTF-8 文本。跳转优先解析所选侧的路径、常见导入和本地声明，动态绑定、复杂类型和部分项目别名可能需要手动搜索。未改动文件取自当前工作区，界面标出实际来源。修改磁盘目录后可点文件树顶部的刷新。
-
-## 从旧版升级
-
-0.3、0.4 和 0.5.0 的草稿、独立包和已读进度可继续使用。旧版细分方案超过 10 项时，预览和阅读页会按相邻标题与共享文件合并展示，保留原有归属、手工调整和已读标记。旧方案的概括可能不够准确，可在「调整方案」中指定同一主功能。
-
-首次使用 ProUse 时，若本机没有新库，应用会读取 `~/Library/Application Support/Review Reader/` 的最近阅读列表。首次打开某份旧快照时，会在本机校验该快照并复制到独立的 ProUse 目录，保留已读状态、分组草案和进度。
-
-请在升级前退出旧版。**保留旧版数据目录，直到需要的旧快照都在新版打开过。** 两个版本各自保存，后续改动不会互相同步。已有 ProUse 库时不会合并旧库。单个旧快照损坏只影响这一份，旧版索引损坏或存储路径含符号链接时应先恢复正常目录和索引。原有手工保存的旧路径仍指向旧版副本，继续修订时请从新版重新复制交接指令。
+新草稿默认隐藏测试与纯文档文件，点击顶栏「只看功能改动」可随时切换。文件树、检查点、进度和批量勾选使用同一范围；已关联工作区仍可通过 `⌘⇧F` 搜索完整源码。
 
 ## 请 Agent 准备一次阅读
 
-工程随附 [prouse 技能](skills/prouse/SKILL.md) 和 [数据约定](skills/prouse/references/contract.md)。在能访问目标的对话中，可以直接说
+仓库随附 [prouse 技能](skills/prouse/SKILL.md) 与 [数据约定](skills/prouse/references/contract.md)。常用触发方式：
 
-> 请按 `skills/prouse/SKILL.md` 执行。只读比较我指定的两个版本，结合本次需求按用户行为分组。打开可编辑草案，共享文件请分模块标注核查位置。
+> `$prouse` 把这次改动按输入校验和后台重试准备成草案。计时器在两处共享，测试放进各自功能。只打开预览。
 
-宿主已发现该技能时可用简写
-
-> $prouse 把这次改动按输入校验和后台重试准备成草案。计时器在两处共享，测试放进各自功能。只打开预览。
-
-若要补齐编辑后失效的提示，在「调整方案」点「请 Skill 补充」，复制指令回对话。应用自身不会召唤模型。宿主 Agent 负责在授权范围内获取两侧完整内容、读需求、核对事实、必要时问清分歧，并检查生成结果。无全局安装要求。由用户在应用确认最终结构。
-
-### 直接使用本地版本
-
-已有准确的比较版本和功能归属时，使用[轻量方案示例](skills/prouse/references/local.md)。例如一个功能的文件可以只列 `["src/search/", "src/shared/history.ts"]`。目录只展开本次比较的改动。Agent 不需要逐个暂存文件或填写哈希。请用本机可信项目的绝对路径设置 `WORKSPACE`，在项目外的私有目录 `STAGE` 中保存 `outline.json`。从本工程根目录执行以下命令。`BASE`、`HEAD_ID` 分别是已核实且本机已有的完整提交 ID。
+若已有准确的本地提交与功能归属，可使用[轻量方案示例](skills/prouse/references/local.md)：
 
 ```sh
 OUTPUT="$WORKSPACE/.prouse/review-$(date +%Y%m%d-%H%M%S)"
@@ -108,32 +100,11 @@ python3 -B -s skills/prouse/scripts/workspace.py "$STAGE/outline.json" "$OUTPUT"
   open -a "$PWD/dist/ProUse.app" "$OUTPUT"
 ```
 
-比较已指定的本地修改时可用 `--worktree "$BASE"`，比较两个本机目录时可用 `--before-dir "$BEFORE_DIR"`。这两种方式需要在输入中列出完整的变更路径。命令输出的 `pendingGroups` 是引导仍待补充的组数，`transport` 标明工作区草稿或完整包。请先核对功能描述和检查点，再在应用中开始阅读。
-
-### 完整暂存输入与辅助分组
-
-直接打包和校验只需 Python 3.10+ 标准库。辅助分组使用工程私有的 CPython 环境和本地 JS/TS 解析器。可按下方构建说明准备环境。应用本身不加载这些组件。请在源项目外创建本人独占的私有目录（权限 `0700`），读写期间保持目录和内容稳定，不使用符号链接。输出指向尚不存在的新目录。输入清单、答复与修订计划建议用 `stage.json`、`answer.json` 和 `plan.json` 等普通文件名，避免以 `~` 开头、包含冒号、反斜线或控制字符。先设置 `STAGE` 和 `OUTPUT`，分别指向暂存目录和新包目标路径。
-
-```sh
-export PROUSE_ENV="$PWD/.build/prouse-python"
-"$PROUSE_ENV/bin/python3" -B -s skills/prouse/scripts/group.py "$STAGE/stage.json" "$OUTPUT" &&
-  python3 -B skills/prouse/scripts/pack.py check "$OUTPUT" &&
-  open -a "$PWD/dist/ProUse.app" "$OUTPUT"
-```
-
-需要复核本地交接时，执行 `python3 -I -B tools/verify_handoff.py "$STAGE/stage.json" "$OUTPUT"`。它只输出汇总计数。它会核对每个文件的旧新字节及标识。若 Agent 提供完整方案，还会检查每个模块和定位是否原样保留。
-
-仅当分组退出 2 且输出 `published: false` 和问题时，先读问题，等决定明确后再传 `--answer answer.json`。文件路径必须相对 `stage.json` 所在目录，不能使用绝对路径。只有参数用法提示时先修正命令。若宿主已逐项确定完整 `plan`，可用 `pack.py build` 直接打包。仅有截断补丁时应先补全内容。输入损坏、候选落后或同一快照有新编辑时，保留旧副本并另存重试。
-
-补充已编辑的分组时，`pack.py revise` 的第二个输入是**完整计划**。从应用草案的 `plan` 复制全部字段，填入当前 `parentRevision`，将 `revision` 加一，仅补充缺项。保留手工选择、原文与顺序。未完成候选可用 `pack.py check "$CANDIDATE" --draft` 检查。只在不加 `--draft` 也通过后声明完整校验成功。
+完整暂存输入与可选分组助手的详细用法见 [skills/prouse/SKILL.md](skills/prouse/SKILL.md)。
 
 ## 构建与测试
 
-构建需要 macOS、完整 Xcode、Rust 1.92 及以上版本和 Python 3.10 及以上版本。发行包的部署目标为 macOS 13.0。本次在 macOS 26.3 的 Apple Silicon 机器验证，未在 macOS 13 或 Intel Mac 实测。锁定的依赖包括 GPUI 0.2.2 和 gpui-component 0.5.1。
-
-### 原生应用
-
-重建前退出正在使用的同名应用。从项目根目录运行以下命令。首次获取依赖需要网络，后面的离线命令复用同一份 Cargo 缓存。
+构建需要 macOS、完整 Xcode、Rust 1.92+ 与 Python 3.10+。应用零新增外部 AST 依赖，支持 `--locked --offline` 离线构建，部署目标为 macOS 13.0（当前在 macOS Apple Silicon 验证）。
 
 ```sh
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -144,26 +115,22 @@ codesign --verify --deep --strict "dist/ProUse.app"
 open "dist/ProUse.app"
 ```
 
-### 可选的分组环境
-
-分组助手会在新建的私有环境中编译随附的解析器。已有环境不会被覆盖。更新解析器后请选择新的空路径。
+原生双尺寸界面回归测试（需先运行一次 `cargo fetch`）：
 
 ```sh
-mkdir -p .build
-export PROUSE_ENV="$PWD/.build/prouse-python"
-host=$(rustc -vV | sed -n 's/^host: //p')
-cargo fetch --locked --target "$host" --manifest-path skills/prouse/scripts/syntax/Cargo.toml
-sh skills/prouse/scripts/build_syntax.sh "$PROUSE_ENV"
-"$PROUSE_ENV/bin/python3" -B -s -m unittest discover -s tests -v
+python3 tools/test_frames.py
+READER_TEST_NARROW=1 python3 tools/test_frames.py
+swift tools/verify_frames.swift
 ```
 
-## 工程资料
+## 工程资料与贡献
 
-- [品牌与产品](docs/prouse/CONCEPT.md) · [设计规范](docs/prouse/DESIGN_SYSTEM.md) · [实际界面](docs/prouse/UI_SPEC.md)
-- [产品需求](PRD.md) · [分组评测方法](ITERATION.md) · [测试结果和复测命令](docs/VERIFICATION.md)
-- [上游复用](vendor/rscode-diff/README.md) 固定 RSCode 的 `native/crates/diff`，保留来源、校验摘要、测试适配、Apache 2.0 和 VS Code MIT 声明。实际调用见 [compare.rs](src/compare.rs)。双栏只读渲染、文件树、状态和导入均在本工程实现。没有修改原编辑器。
-- [第三方声明](licenses/ThirdPartyNotices.txt)随应用分发。上游组件保留各自的版权与许可。仓库未为其他项目内容授予单独的开源许可。
+- [品牌与产品](docs/prouse/CONCEPT.md) · [设计规范](docs/prouse/DESIGN_SYSTEM.md) · [界面导览](docs/prouse/UI_SPEC.md)
+- [产品需求](PRD.md) · [分组评测方法](ITERATION.md) · [验证记录](docs/VERIFICATION.md)
+- 欢迎通过 Issue 和 Pull Request 参与改进，请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- [上游复用](vendor/rscode-diff/README.md) 固定 RSCode 的 `native/crates/diff`（Apache 2.0 / VS Code MIT），调用见 [src/compare.rs](src/compare.rs)。
+- [第三方声明](licenses/ThirdPartyNotices.txt) 随应用分发。ProUse 本体采用 [MIT 许可证](LICENSE)，上游组件（含 `vendor/rscode-diff`）保留各自的版权与许可。
 
-## 使用边界
+## 安全与使用边界
 
-应用离线读取本地包和已关联工作区，不调用 Git、模型或代码托管平台，不执行被审查代码，不修改业务文件、发评论或合入。工作区索引从所选根目录向下读取 `.gitignore` 和 `.ignore`，忽略上级规则、符号链接、`.prouse`、常见依赖与缓存目录以及部分常见敏感文件名。比如 `.env.local`、`.netrc`、`.npmrc.backup`、`.ssh/` 和常见密钥会被排除，`.gitignore` 仍可作为普通项目配置处理。路径规则不能识别所有机密。只关联允许阅读的目录。深度超过 128 层的子目录不会收录。文本使用 UTF-8，二进制或不可解码内容展示摘要。极端输入触发简化对齐时保留原始行，可见提示以界面为准。语法着色与逐行比对不保证理解语言语义。私有副本含源文件原文，按源项目的保密要求管理。
+应用离线只读本地阅读包、已关联工作区，以及用户主动点击时的 Orca / Herdr 工作区列表；不调用模型或代码托管平台，不执行被审查代码，不修改业务仓库、Orca / Herdr 状态、发评论或合入。工作区索引仅从所选根目录向下读取 `.gitignore` 与 `.ignore`，跳过符号链接、`.prouse`、常见依赖目录和常见敏感文件名（如 `.env.local`、`.netrc`、`.ssh/`、密钥备份等）。

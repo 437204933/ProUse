@@ -13,6 +13,16 @@ pub(super) enum Dialog {
     Display,
     Tree,
     Drafts(workspace::Drafts),
+    Integrations {
+        source: Option<prouse::integrations::SourceApp>,
+        items: Vec<prouse::integrations::ExternalWorkspace>,
+        notes: Vec<String>,
+        loading: bool,
+    },
+    Onboarding {
+        step: u8,
+        lang: onboarding::Lang,
+    },
     Feature([Field; 2]),
     Rank,
     Reset,
@@ -807,6 +817,9 @@ impl Reader {
                         v.close_dialog();
                         v.nav = None;
                         v.explorer.invalidate();
+                        if change.new_value && !change.ids.is_empty() {
+                            v.auto_collapse_for(&change.ids);
+                        }
                         v.persist(cx);
                         v.toast(change.summary(), cx);
                         Ok(())
@@ -986,7 +999,14 @@ impl Reader {
                     13.,
                 ));
                 if drafts.entries.is_empty() {
-                    body=body.child(label("这里还没有可用的草稿。让 Agent 在当前项目运行 $prouse，生成 .prouse/ 下的阅读包后再打开工作区。",p.text,14.).line_height(px(23.)));
+                    body = body.child(
+                        label(
+                            "这里还没有 .prouse/ 阅读草稿。你可以直接打开此文件夹浏览代码、搜索和跳转 TypeScript 定义；如需按功能评审改动，也可让 Agent 运行 $prouse 生成草稿。",
+                            p.text,
+                            14.,
+                        )
+                        .line_height(px(23.)),
+                    );
                 }
                 for (i, draft) in drafts.entries.iter().enumerate() {
                     let path = draft.path.clone();
@@ -1031,13 +1051,27 @@ impl Reader {
                     ));
                 }
                 let root = drafts.root.clone();
-                foot = foot.child(self.btn(
-                    "refresh-drafts",
-                    "刷新",
-                    Kind::Normal,
-                    cx,
-                    move |v, _, cx| v.import(root.clone(), cx),
-                ));
+                let open_root = drafts.root.clone();
+                let empty = drafts.entries.is_empty();
+                foot = foot
+                    .child(self.btn(
+                        "refresh-drafts",
+                        "刷新",
+                        Kind::Normal,
+                        cx,
+                        move |v, _, cx| v.import(root.clone(), cx),
+                    ))
+                    .child(self.btn(
+                        "open-folder",
+                        if empty {
+                            "直接打开工作区"
+                        } else {
+                            "直接浏览文件夹"
+                        },
+                        if empty { Kind::Primary } else { Kind::Normal },
+                        cx,
+                        move |v, _, cx| v.open_folder(open_root.clone(), cx),
+                    ));
             }
             Dialog::Tree => {
                 title = "文件树";
@@ -1217,6 +1251,24 @@ impl Reader {
                             cx,
                             |v, _, cx| v.bind_workspace(cx),
                         )),
+                )
+                .child(
+                    row()
+                        .gap_2()
+                        .child(self.btn(
+                            "import-integrations",
+                            "从 Orca / Herdr 导入…",
+                            Kind::Normal,
+                            cx,
+                            |v, _, cx| v.open_integrations(cx),
+                        ))
+                        .child(self.btn(
+                            "open-onboarding",
+                            "新手引导",
+                            Kind::Quiet,
+                            cx,
+                            |v, _, _| v.open_onboarding(onboarding::Lang::Zh),
+                        )),
                 );
                 let font = s.font;
                 let dark = s.dark;
@@ -1227,7 +1279,24 @@ impl Reader {
                     .child(row().gap_3().child(self.btn("smaller","−",Kind::Normal,cx,move|v,w,cx|v.style(font.saturating_sub(1).max(10),dark,w,cx)))
                         .child(label(format!("{font} px"),p.text,14.)).child(self.btn("larger","＋",Kind::Normal,cx,move|v,w,cx|v.style((font+1).min(24),dark,w,cx)))
                         .child(self.btn("default","重置",Kind::Quiet,cx,move|v,w,cx|v.style(13,dark,w,cx))))
-                    .child(label("⌘F 查找文件   ·   ⌘⇧F 搜索代码   ·   ⌘Z 撤销   ·   Esc 返回\n按住 ⌘ 预览，点击跳转。拖动对比分隔线，双击恢复等宽。",p.weak,13.).line_height(px(22.)));
+                    .child(label("⌘⇧P 命令面板（重开 / 终端 / 快捷操作）   ·   ⌘F 文件内查找   ·   ⌘⇧F 全局搜索\n⌘B 收起功能点   ·   ⌘⇧↩ 禅模式   ·   单击选中高亮   ·   ⌘ 悬停预览   ·   ⌘ 点击跳转",p.weak,13.).line_height(px(22.)));
+            }
+            Dialog::Integrations {
+                source,
+                items,
+                notes,
+                loading,
+            } => {
+                let (t, b, f) = self.render_integrations(*source, items, notes, *loading, cx);
+                title = t;
+                body = b;
+                foot = f;
+            }
+            Dialog::Onboarding { step, lang } => {
+                let (t, b, f) = self.render_onboarding(*step, *lang, cx);
+                title = t;
+                body = b;
+                foot = f;
             }
             Dialog::Rank => {
                 title = "按重要性筛选";

@@ -5,7 +5,19 @@ use gpui_component::Root;
 use prouse::storage::Store;
 use std::path::PathBuf;
 
-actions!(prouse, [Quit, Close, Choose, Find, FindCode]);
+actions!(
+    prouse,
+    [
+        Quit,
+        Close,
+        Choose,
+        Find,
+        FindCode,
+        Palette,
+        ToggleSidebar,
+        ToggleZen
+    ]
+);
 
 fn main() {
     #[cfg(feature = "qa")]
@@ -13,14 +25,22 @@ fn main() {
         app::checks::run();
         return;
     }
-    let (sender, inbox) = async_channel::unbounded::<PathBuf>();
-    if let Some(arg) = std::env::args_os()
-        .skip(1)
-        .find(|a| !a.to_string_lossy().starts_with('-'))
+    let (sender, inbox) = async_channel::unbounded::<(PathBuf, bool)>();
+    let mut has_cli_target = false;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(pos) = args
+        .iter()
+        .position(|a| a == "--workspace" || a == "--folder")
+        && let Some(dir) = args.get(pos + 1)
     {
-        let _ = sender.try_send(arg.into());
+        has_cli_target = true;
+        let _ = sender.try_send((PathBuf::from(dir), true));
+    } else if let Some(arg) = args.iter().find(|a| !a.to_string_lossy().starts_with('-')) {
+        has_cli_target = true;
+        let _ = sender.try_send((PathBuf::from(arg), false));
     } else if let Some(dir) = prouse::workspace::from_cwd() {
-        let _ = sender.try_send(dir);
+        has_cli_target = true;
+        let _ = sender.try_send((dir, false));
     }
     let application = Application::new();
     application.on_open_urls(move |urls| {
@@ -31,7 +51,7 @@ fn main() {
                 && url.host().is_none()
                 && let Ok(path) = url.to_file_path()
             {
-                let _ = sender.try_send(path);
+                let _ = sender.try_send((path, false));
             }
         }
     });
@@ -44,13 +64,19 @@ fn main() {
             KeyBinding::new("cmd-o", Choose, None),
             KeyBinding::new("cmd-f", Find, None),
             KeyBinding::new("cmd-shift-f", FindCode, None),
+            KeyBinding::new("cmd-shift-p", Palette, None),
+            KeyBinding::new("cmd-b", ToggleSidebar, None),
+            KeyBinding::new("cmd-shift-enter", ToggleZen, None),
         ]);
         cx.set_menus(vec![Menu {
             name: "ProUse".into(),
             items: vec![
+                MenuItem::action("命令面板…", Palette),
                 MenuItem::action("打开工作区或草案…", Choose),
                 MenuItem::action("查找文件", Find),
                 MenuItem::action("搜索代码", FindCode),
+                MenuItem::action("收起 / 显示功能点", ToggleSidebar),
+                MenuItem::action("切换禅模式", ToggleZen),
                 MenuItem::separator(),
                 MenuItem::action("关闭窗口", Close),
                 MenuItem::action("退出 ProUse", Quit),
@@ -77,15 +103,23 @@ fn main() {
                 },
                 move |window, cx| {
                     window.set_window_title("ProUse");
-                    let reader = cx.new(|cx| app::Reader::new(Store::system(), window, cx));
+                    let reader =
+                        cx.new(|cx| app::Reader::new(Store::system(), !has_cli_target, window, cx));
                     let target = reader.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
                         target.update(cx, |v, cx| v.persist(cx)).unwrap_or(true)
                     });
                     let target = reader.downgrade();
                     cx.spawn(async move |cx| {
-                        while let Ok(path) = inbox.recv().await {
-                            if target.update(cx, |v, cx| v.import(path, cx)).is_err() {
+                        while let Ok((path, folder_only)) = inbox.recv().await {
+                            let res = target.update(cx, |v, cx| {
+                                if folder_only {
+                                    v.open_folder(path, cx);
+                                } else {
+                                    v.import(path, cx);
+                                }
+                            });
+                            if res.is_err() {
                                 break;
                             }
                         }

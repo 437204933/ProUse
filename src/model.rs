@@ -509,6 +509,32 @@ pub struct Snapshot {
     pub details: BTreeMap<String, Metadata>,
     index: BTreeMap<String, usize>,
 }
+impl Snapshot {
+    pub fn workspace_only(root: PathBuf, title: String) -> Self {
+        let manifest = Manifest {
+            schema_version: 1,
+            snapshot_id: format!("s-{}", digest(root.to_string_lossy().as_bytes())),
+            title,
+            source_label: "本地工作区".into(),
+            before_label: "只读浏览".into(),
+            after_label: "当前磁盘".into(),
+            files: vec![],
+            plan: Plan {
+                revision: 1,
+                prefer_flat: true,
+                ..Default::default()
+            },
+        };
+        Self {
+            manifest,
+            folder: root,
+            sorted: vec![],
+            features: Scope::default(),
+            details: BTreeMap::new(),
+            index: BTreeMap::new(),
+        }
+    }
+}
 impl Manifest {
     pub fn key(&self) -> String {
         let mut ids = self.files.iter().map(|f| &f.id).collect::<Vec<_>>();

@@ -5,7 +5,7 @@ use crate::{
     ui::*,
 };
 use gpui::{prelude::*, *};
-use std::{ops::Range, rc::Rc, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct Scrolled;
@@ -16,6 +16,101 @@ pub enum Inspect {
     Follow(Link),
     Open(Location),
     Leave,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindMatch {
+    pub row: usize,
+    pub side: usize,
+    pub line: usize,
+    pub range: Range<usize>,
+}
+
+const MARK_DEL: u8 = 1;
+const MARK_ADD: u8 = 2;
+const MINIMAP_WIDTH: f32 = 16.;
+const MAX_FIND_MATCHES: usize = 2000;
+
+fn token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$')
+}
+
+fn word_ranges(text: &str, range: Range<usize>, word: &str, whole_word: bool) -> Vec<Range<usize>> {
+    if word.is_empty() || range.is_empty() {
+        return vec![];
+    }
+    let slice = &text[range.clone()];
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = slice[offset..].find(word) {
+        let abs_start = range.start + offset + pos;
+        let abs_end = abs_start + word.len();
+        let left_ok = !whole_word
+            || !text[..abs_start]
+                .chars()
+                .next_back()
+                .is_some_and(token_char);
+        let right_ok = !whole_word || !text[abs_end..].chars().next().is_some_and(token_char);
+        if left_ok && right_ok {
+            out.push(abs_start..abs_end);
+        }
+        offset += pos + word.len().max(1);
+    }
+    out
+}
+
+fn find_literal_ranges(text: &str, range: Range<usize>, re: &regex::Regex) -> Vec<Range<usize>> {
+    let slice = &text[range.clone()];
+    re.find_iter(slice)
+        .map(|m| (range.start + m.start())..(range.start + m.end()))
+        .collect()
+}
+
+fn build_minimap_marks(diff: &Comparison) -> Vec<(usize, usize, u8)> {
+    let mut marks: Vec<(usize, usize, u8)> = Vec::new();
+    for (i, r) in diff.rows.iter().enumerate() {
+        if !r.changed {
+            continue;
+        }
+        let mask = (u8::from(r.lines[0].is_some()) * MARK_DEL)
+            | (u8::from(r.lines[1].is_some()) * MARK_ADD);
+        if mask == 0 {
+            continue;
+        }
+        if let Some(last) = marks.last_mut()
+            && last.1 == i
+            && last.2 == mask
+        {
+            last.1 = i + 1;
+        } else {
+            marks.push((i, i + 1, mask));
+        }
+    }
+    marks
+}
+
+fn merge_interval(out: &mut Vec<(f32, f32)>, y0: f32, y1: f32) {
+    if let Some(last) = out.last_mut()
+        && y0 <= last.1 + 0.5
+    {
+        last.1 = last.1.max(y1);
+    } else {
+        out.push((y0, y1));
+    }
+}
+
+fn minimap_thumb(total: usize, visible: f32, top: f32, track_h: f32) -> (f32, f32) {
+    if total == 0 || track_h <= 1. {
+        return (0., 0.);
+    }
+    let total_f = total as f32;
+    if total_f <= visible {
+        return (0., track_h);
+    }
+    let thumb_h = ((visible / total_f) * track_h).max(18.).min(track_h);
+    let max_top = (total_f - visible).max(1.);
+    let frac = (top / max_top).clamp(0., 1.);
+    (frac * (track_h - thumb_h), thumb_h)
 }
 
 /// A single-source preview never needs a pair of alignment cells per line.
@@ -95,11 +190,23 @@ pub struct CodeView {
     motion: u64,
     pub split: u16,
     resizing: bool,
+    scrubbing: bool,
+    minimap_bounds: Rc<Cell<Bounds<Pixels>>>,
+    minimap_marks: Rc<Vec<(usize, usize, u8)>>,
     single: Option<Source>,
     document: Option<Rc<SourceText>>,
     slices: Rc<ViewportSlices>,
     pointer: Option<(Link, Point<Pixels>)>,
     link: Option<Link>,
+    selected_word: Option<String>,
+    selected_whole: bool,
+    selected_rows: Rc<Vec<usize>>,
+    find_query: String,
+    find_case: bool,
+    find_regex: Option<Rc<regex::Regex>>,
+    find_matches: Vec<FindMatch>,
+    find_rows: Rc<Vec<usize>>,
+    find_index: usize,
     highlight: Option<(usize, Range<usize>)>,
 }
 impl EventEmitter<Scrolled> for CodeView {}
@@ -128,6 +235,7 @@ impl CodeView {
             .map(|line| columns(line))
             .max()
             .unwrap_or_default();
+        let minimap_marks = Rc::new(build_minimap_marks(&diff));
         let mut view = Self {
             diff: Rc::new(diff),
             paths,
@@ -141,11 +249,23 @@ impl CodeView {
             motion: 0,
             split: 500,
             resizing: false,
+            scrubbing: false,
+            minimap_bounds: Rc::new(Cell::new(Bounds::default())),
+            minimap_marks,
             single: None,
             document: None,
             slices: Rc::default(),
             pointer: None,
             link: None,
+            selected_word: None,
+            selected_whole: true,
+            selected_rows: Rc::default(),
+            find_query: String::new(),
+            find_case: false,
+            find_regex: None,
+            find_matches: vec![],
+            find_rows: Rc::default(),
+            find_index: 0,
             highlight: None,
         };
         view.jump(anchor, target.is_some() || saved.is_none(), cx);
@@ -214,6 +334,158 @@ impl CodeView {
             })
         })
     }
+    pub fn selected_word(&self) -> Option<&str> {
+        self.selected_word.as_deref()
+    }
+    pub fn find_status(&self) -> (usize, usize) {
+        if self.find_matches.is_empty() {
+            (0, 0)
+        } else {
+            (self.find_index + 1, self.find_matches.len())
+        }
+    }
+    pub fn find_query(&self) -> &str {
+        &self.find_query
+    }
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected_word.take().is_some() {
+            self.selected_rows = Rc::default();
+            cx.notify();
+        }
+    }
+    fn set_selected_word(&mut self, word: Option<String>, whole: bool) {
+        self.selected_word = word;
+        self.selected_whole = whole;
+        let Some(target) = self.selected_word.clone() else {
+            self.selected_rows = Rc::default();
+            return;
+        };
+        let mut rows = Vec::new();
+        let count = self.row_count();
+        let single = self.single.is_some();
+        for i in 0..count {
+            let mut matched = false;
+            for side in usize::from(single)..2 {
+                let n = if single {
+                    Some(i + 1)
+                } else {
+                    self.diff.rows[i].lines[side]
+                };
+                if let Some(n) = n {
+                    let line = self.line(side, n);
+                    if !word_ranges(line, 0..line.len(), &target, whole).is_empty() {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                rows.push(i);
+            }
+        }
+        self.selected_rows = Rc::new(rows);
+    }
+    pub fn set_find(&mut self, query: &str, sensitive: bool, cx: &mut Context<Self>) {
+        self.find_query = query.to_owned();
+        self.find_case = sensitive;
+        self.find_matches.clear();
+        self.find_rows = Rc::default();
+        self.find_index = 0;
+        if query.is_empty() {
+            self.find_regex = None;
+            cx.notify();
+            return;
+        }
+        let Ok(re) = regex::RegexBuilder::new(&regex::escape(query))
+            .case_insensitive(!sensitive)
+            .build()
+        else {
+            self.find_regex = None;
+            cx.notify();
+            return;
+        };
+        let single = self.single.is_some();
+        let count = self.row_count();
+        let mut rows = Vec::new();
+        let mut matches = Vec::new();
+        'outer: for i in 0..count {
+            let mut row_hit = false;
+            for side in usize::from(single)..2 {
+                let n = if single {
+                    Some(i + 1)
+                } else {
+                    self.diff.rows[i].lines[side]
+                };
+                let Some(n) = n else { continue };
+                let line = self.line(side, n);
+                for m in re.find_iter(line) {
+                    matches.push(FindMatch {
+                        row: i,
+                        side,
+                        line: n,
+                        range: m.start()..m.end(),
+                    });
+                    row_hit = true;
+                    if matches.len() >= MAX_FIND_MATCHES {
+                        if row_hit {
+                            rows.push(i);
+                        }
+                        break 'outer;
+                    }
+                }
+            }
+            if row_hit {
+                rows.push(i);
+            }
+        }
+        self.find_matches = matches;
+        self.find_regex = Some(Rc::new(re));
+        self.find_rows = Rc::new(rows);
+        if !self.find_matches.is_empty() {
+            let top = self.top();
+            self.find_index = self
+                .find_matches
+                .iter()
+                .position(|m| m.row >= top)
+                .unwrap_or(0);
+            self.focus_find_match(cx);
+        } else {
+            cx.notify();
+        }
+    }
+    pub fn step_find(&mut self, next: bool, cx: &mut Context<Self>) {
+        let len = self.find_matches.len();
+        if len == 0 {
+            return;
+        }
+        self.find_index = if next {
+            (self.find_index + 1) % len
+        } else {
+            (self.find_index + len - 1) % len
+        };
+        self.focus_find_match(cx);
+    }
+    pub fn clear_find(&mut self, cx: &mut Context<Self>) {
+        if !self.find_query.is_empty() || !self.find_matches.is_empty() {
+            self.find_query.clear();
+            self.find_regex = None;
+            self.find_matches.clear();
+            self.find_rows = Rc::default();
+            self.find_index = 0;
+            cx.notify();
+        }
+    }
+    fn focus_find_match(&mut self, cx: &mut Context<Self>) {
+        let Some(m) = self.find_matches.get(self.find_index).cloned() else {
+            return;
+        };
+        let line = self.line(m.side, m.line);
+        let col = columns(&line[..m.range.start.min(line.len())]);
+        if col < self.column || col > self.column + 48 {
+            self.column = col.saturating_sub(12);
+        }
+        self.jump(m.row, true, cx);
+    }
     pub fn modifiers(&mut self, down: bool, cx: &mut Context<Self>) {
         let next = if down { self.pointer.clone() } else { None };
         if next.as_ref().map(|(link, _)| link) == self.link.as_ref() {
@@ -226,18 +498,64 @@ impl CodeView {
         }
         cx.notify();
     }
+    pub fn clear_peek(&mut self, cx: &mut Context<Self>) {
+        if self.link.take().is_some() {
+            cx.notify();
+        }
+    }
     fn leave(&mut self, cx: &mut Context<Self>) {
         self.pointer = None;
-        self.modifiers(false, cx);
+        let had = self.link.take().is_some();
+        cx.emit(Inspect::Leave);
+        if had {
+            cx.notify();
+        }
     }
     pub fn dragging_split(&self) -> bool {
         self.resizing
+    }
+    pub fn dragging_minimap(&self) -> bool {
+        self.scrubbing
     }
     pub fn drag_split(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
         if e.pressed_button == Some(MouseButton::Left) {
             self.resize(e.position.x, cx)
         } else {
             self.finish_resize(cx)
+        }
+    }
+    pub fn drag_minimap(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if e.pressed_button == Some(MouseButton::Left) {
+            self.scrub_to(e.position.y, cx)
+        } else {
+            self.finish_scrub(cx)
+        }
+    }
+    fn scrub_to(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let total = self.row_count();
+        if total == 0 {
+            return;
+        }
+        let bounds = self.minimap_bounds.get();
+        let track_h = f32::from(bounds.size.height);
+        if track_h <= 1. {
+            return;
+        }
+        let frac = (f32::from(y - bounds.origin.y) / track_h).clamp(0., 1.);
+        let row = ((frac * total as f32).floor() as usize).min(total - 1);
+        self.leave(cx);
+        self.anchor = row;
+        self.pulse = None;
+        self.motion += 1;
+        self.scroll
+            .scroll_to_item_strict(row, ScrollStrategy::Center);
+        cx.emit(Scrolled);
+        cx.notify();
+    }
+    fn finish_scrub(&mut self, cx: &mut Context<Self>) {
+        if self.scrubbing {
+            self.scrubbing = false;
+            cx.notify();
         }
     }
     fn resize(&mut self, x: Pixels, cx: &mut Context<Self>) {
@@ -465,6 +783,9 @@ fn styled(
     range: Range<usize>,
     p: Palette,
     hover: Option<&Range<usize>>,
+    word_hits: &[Range<usize>],
+    find_hits: &[Range<usize>],
+    active_find: Option<&Range<usize>>,
 ) -> StyledText {
     let left = range.start;
     let s = &source[range];
@@ -476,6 +797,26 @@ fn styled(
         tone(0xf6c8cd, 0x57242c)
     } else {
         tone(0xc0ebd9, 0x1f5443)
+    };
+    let word_bg = if p.dark {
+        color(0x524292).opacity(0.70)
+    } else {
+        color(0xc9dafd).opacity(0.88)
+    };
+    let find_bg = if p.dark {
+        color(0x6b4e16).opacity(0.78)
+    } else {
+        color(0xfde68a).opacity(0.90)
+    };
+    let active_bg = if p.dark {
+        color(0xc27803)
+    } else {
+        color(0xf59e0b).opacity(0.92)
+    };
+    let active_fg = if p.dark {
+        color(0xffffff)
+    } else {
+        color(0x181a1f)
     };
     while cursor < s.len() {
         let rest = &s[cursor..];
@@ -514,12 +855,21 @@ fn styled(
         }
         let mut pos = cursor;
         while pos < end {
-            let active = marks.iter().any(|m| m.contains(&(pos + left)));
+            let abs = pos + left;
+            let active = marks.iter().any(|m| m.contains(&abs));
+            let is_active_find = active_find.is_some_and(|m| m.contains(&abs));
+            let is_find = !is_active_find && find_hits.iter().any(|m| m.contains(&abs));
+            let is_word =
+                !is_active_find && !is_find && word_hits.iter().any(|m| m.contains(&abs));
+            let is_hover = hover.is_some_and(|m| m.contains(&abs));
             let next = marks
                 .iter()
+                .chain(word_hits.iter())
+                .chain(find_hits.iter())
+                .chain(active_find.into_iter())
+                .chain(hover.into_iter())
                 .flat_map(|m| [m.start, m.end])
-                .chain(hover.into_iter().flat_map(|m| [m.start, m.end]))
-                .filter(|&x| x > pos + left && x < end + left)
+                .filter(|&x| x > abs && x < end + left)
                 .min()
                 .map_or(end, |x| x - left);
             let a = text.len();
@@ -531,22 +881,34 @@ fn styled(
                     c => text.push(c),
                 }
             }
+            let run_bg = if is_active_find {
+                Some(active_bg)
+            } else if is_find {
+                Some(find_bg)
+            } else if is_word {
+                Some(word_bg)
+            } else if active {
+                Some(inline)
+            } else {
+                None
+            };
+            let run_fg = if is_hover {
+                p.accent
+            } else if is_active_find {
+                active_fg
+            } else {
+                fg
+            };
             runs.push((
                 a..text.len(),
                 HighlightStyle {
-                    color: Some(if hover.is_some_and(|m| m.contains(&(pos + left))) {
-                        p.accent
-                    } else {
-                        fg
+                    color: Some(run_fg),
+                    underline: is_hover.then_some(UnderlineStyle {
+                        color: Some(p.accent),
+                        thickness: px(1.),
+                        wavy: false,
                     }),
-                    underline: hover.filter(|m| m.contains(&(pos + left))).map(|_| {
-                        UnderlineStyle {
-                            color: Some(p.accent),
-                            thickness: px(1.),
-                            wavy: false,
-                        }
-                    }),
-                    background_color: active.then_some(inline),
+                    background_color: run_bg,
                     ..Default::default()
                 },
             ));
@@ -586,6 +948,10 @@ struct Paint {
     single: bool,
     document: Option<Rc<SourceText>>,
     hover: Option<Link>,
+    selected_word: Option<String>,
+    selected_whole: bool,
+    find_regex: Option<Rc<regex::Regex>>,
+    active_find: Option<(usize, usize, Range<usize>)>,
     highlight: Option<(usize, Range<usize>)>,
 }
 
@@ -610,7 +976,32 @@ impl Paint {
             .filter(|l| l.line == n && (self.single || l.source.origin.side() == Some(side)))
             .map(|l| &l.token.range);
         let slice = self.slices.get(text, side, n, self.start);
-        let label = styled(text, &marks, side, slice.clone(), self.palette, hover);
+        let word_hits = self
+            .selected_word
+            .as_deref()
+            .map(|w| word_ranges(text, slice.clone(), w, self.selected_whole))
+            .unwrap_or_default();
+        let find_hits = self
+            .find_regex
+            .as_deref()
+            .map(|re| find_literal_ranges(text, slice.clone(), re))
+            .unwrap_or_default();
+        let active_find = self
+            .active_find
+            .as_ref()
+            .filter(|(r, s, _)| *r == i && *s == side)
+            .map(|(_, _, range)| range);
+        let label = styled(
+            text,
+            &marks,
+            side,
+            slice.clone(),
+            self.palette,
+            hover,
+            &word_hits,
+            &find_hits,
+            active_find,
+        );
         let layout = label.layout().clone();
         let get = move |v: &CodeView, position: Point<Pixels>| -> Option<Link> {
             let line = v.line(side, n);
@@ -639,7 +1030,7 @@ impl Paint {
             .child(label)
             .on_mouse_move(move |e, _, cx| {
                 let _ = a.update(cx, |v, cx| {
-                    if v.resizing {
+                    if v.resizing || v.scrubbing {
                         return;
                     }
                     v.pointer = get(v, e.position).map(|l| (l, e.position));
@@ -653,21 +1044,35 @@ impl Paint {
                             l.line == n
                                 && (v.single.is_some() || l.source.origin.side() == Some(side))
                         }) {
-                            v.leave(cx)
+                            v.pointer = None;
+                            v.modifiers(false, cx);
                         }
                     });
                 }
             })
             .on_mouse_down(MouseButton::Left, move |e, _, cx| {
-                if !e.modifiers.platform {
+                if e.modifiers.control {
                     return;
                 }
                 let _ = c.update(cx, |v, cx| {
                     if let Some(link) = click(v, e.position) {
-                        v.pointer = None;
-                        v.link = None;
                         cx.stop_propagation();
-                        cx.emit(Inspect::Follow(link));
+                        if e.modifiers.platform {
+                            v.pointer = None;
+                            v.link = None;
+                            cx.emit(Inspect::Follow(link));
+                        } else {
+                            // Plain click / double-click selects the word and highlights matches.
+                            if v.link.take().is_some() {
+                                cx.emit(Inspect::Leave);
+                            }
+                            let whole = !link.token.path;
+                            v.set_selected_word(Some(link.token.text), whole);
+                        }
+                        cx.notify();
+                    } else if v.selected_word.take().is_some() || v.link.take().is_some() {
+                        v.selected_rows = Rc::default();
+                        cx.emit(Inspect::Leave);
                         cx.notify();
                     }
                 });
@@ -855,6 +1260,10 @@ impl Render for CodeView {
                             })
                     })
             }));
+        let active_find = self
+            .find_matches
+            .get(self.find_index)
+            .map(|m| (m.row, m.side, m.range.clone()));
         let paint = Paint {
             slices: self.slices.clone(),
             view: cx.entity().downgrade(),
@@ -867,16 +1276,22 @@ impl Render for CodeView {
             ratio,
             single,
             hover: self.link.clone(),
+            selected_word: self.selected_word.clone(),
+            selected_whole: self.selected_whole,
+            find_regex: self.find_regex.clone(),
+            active_find,
             highlight: self.highlight.clone(),
         };
-        let body = if self.row_count() == 0 {
+        let row_count = self.row_count();
+        let show_minimap = !single && row_count > 0;
+        let body = if row_count == 0 {
             row()
                 .flex_1()
                 .justify_center()
                 .child(label("空文件", p.weak, 14.))
                 .into_any_element()
         } else {
-            let list = uniform_list("comparison", self.row_count(), move |range, _, _| {
+            let list = uniform_list("comparison", row_count, move |range, _, _| {
                 range.map(|i| paint.row(i)).collect()
             })
             .size_full()
@@ -889,15 +1304,16 @@ impl Render for CodeView {
                 .child(list)
                 .into_any_element()
         };
-        let mut surface = col()
+        let mut compare = col()
             .flex_1()
+            .h_full()
             .relative()
             .overflow_hidden()
             .when(!single, |el| el.child(header))
             .child(body);
-        if !single && self.row_count() > 0 {
+        if show_minimap {
             let moving = self.resizing;
-            surface = surface.child(
+            compare = compare.child(
                 div()
                     .id("diff-sash")
                     .absolute()
@@ -932,6 +1348,178 @@ impl Render for CodeView {
                             cx.notify()
                         }),
                     ),
+            );
+        }
+        let mut surface = div()
+            .flex()
+            .flex_row()
+            .min_w_0()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(compare);
+        if show_minimap {
+            let bounds_cell = self.minimap_bounds.clone();
+            let bounds_paint = self.minimap_bounds.clone();
+            let marks = self.minimap_marks.clone();
+            let marker_rows = if !self.find_rows.is_empty() {
+                (self.find_rows.clone(), p.warn.opacity(0.95))
+            } else {
+                (self.selected_rows.clone(), p.accent.opacity(0.8))
+            };
+            let scroll = self.scroll.clone();
+            let row_h = self.height();
+            let scrubbing = self.scrubbing;
+            let track_bg = if p.dark { color(0x110e20) } else { p.panel };
+            let thumb_bg = if p.dark {
+                color(0xffffff).opacity(if scrubbing { 0.18 } else { 0.11 })
+            } else {
+                color(0x000000).opacity(if scrubbing { 0.16 } else { 0.09 })
+            };
+            let minimap = div()
+                .id("diff-minimap")
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .bg(track_bg)
+                .border_l_1()
+                .border_color(p.line)
+                .cursor_pointer()
+                .occlude()
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_cell.set(bounds);
+                            bounds
+                        },
+                        move |bounds, _, window, _| {
+                            bounds_paint.set(bounds);
+                            let track_h = f32::from(bounds.size.height);
+                            let track_w = f32::from(bounds.size.width);
+                            if track_h <= 1. || track_w <= 1. {
+                                return;
+                            }
+                            let (visible, top) = {
+                                let state = scroll.0.borrow();
+                                let vh = f32::from(state.base_handle.bounds().size.height);
+                                let visible = (vh / row_h).max(1.);
+                                let top = if let Some(pending) = &state.deferred_scroll_to_item {
+                                    match pending.strategy {
+                                        ScrollStrategy::Center => {
+                                            (pending.item_index as f32 - visible * 0.5).max(0.)
+                                        }
+                                        ScrollStrategy::Bottom => {
+                                            (pending.item_index as f32 - visible).max(0.)
+                                        }
+                                        ScrollStrategy::Top => pending.item_index as f32,
+                                    }
+                                } else {
+                                    (-f32::from(state.base_handle.offset().y) / row_h).max(0.)
+                                };
+                                (visible, top)
+                            };
+                            let (thumb_y, thumb_h) =
+                                minimap_thumb(row_count, visible, top, track_h);
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(bounds.origin.x, bounds.origin.y + px(thumb_y)),
+                                    size(bounds.size.width, px(thumb_h)),
+                                ),
+                                thumb_bg,
+                            ));
+                            let mut del_runs = Vec::new();
+                            let mut add_runs = Vec::new();
+                            let inv = track_h / row_count as f32;
+                            for &(start, end, mask) in marks.iter() {
+                                let y0 = start as f32 * inv;
+                                let y1 = (end as f32 * inv).max(y0 + 2.5).min(track_h);
+                                if mask & MARK_DEL != 0 {
+                                    merge_interval(&mut del_runs, y0, y1);
+                                }
+                                if mask & MARK_ADD != 0 {
+                                    merge_interval(&mut add_runs, y0, y1);
+                                }
+                            }
+                            let gap = 0.5;
+                            let pad = 1.5;
+                            let col_w = ((track_w - pad * 2. - gap) * 0.5).max(2.);
+                            for (runs, x_off, tint) in [
+                                (del_runs, pad, p.danger.opacity(0.9)),
+                                (add_runs, pad + col_w + gap, p.good.opacity(0.9)),
+                            ] {
+                                for (y0, y1) in runs {
+                                    let h = (y1 - y0).max(2.).min(track_h - y0);
+                                    if h > 0. {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(
+                                                    bounds.origin.x + px(x_off),
+                                                    bounds.origin.y + px(y0),
+                                                ),
+                                                size(px(col_w), px(h)),
+                                            ),
+                                            tint,
+                                        ));
+                                    }
+                                }
+                            }
+                            let (rows, tick_tint) = &marker_rows;
+                            if !rows.is_empty() {
+                                let mut ticks = Vec::new();
+                                for &r in rows.iter() {
+                                    let y0 = r as f32 * inv;
+                                    let y1 = (y0 + 2.).min(track_h);
+                                    merge_interval(&mut ticks, y0, y1);
+                                }
+                                for (y0, y1) in ticks {
+                                    let h = (y1 - y0).max(2.).min(track_h - y0);
+                                    if h > 0. {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(
+                                                    bounds.origin.x + px(1.),
+                                                    bounds.origin.y + px(y0),
+                                                ),
+                                                size(px((track_w - 2.).max(2.)), px(h)),
+                                            ),
+                                            *tick_tint,
+                                        ));
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|v, e: &MouseDownEvent, _, cx| {
+                        v.scrubbing = true;
+                        v.scrub_to(e.position.y, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
+                    if v.scrubbing {
+                        v.drag_minimap(e, cx);
+                    }
+                }));
+            surface = surface.child(
+                col()
+                    .flex_none()
+                    .w(px(MINIMAP_WIDTH))
+                    .h_full()
+                    .child(
+                        div()
+                            .flex_none()
+                            .h(px(31.))
+                            .w_full()
+                            .bg(p.panel)
+                            .border_b_1()
+                            .border_l_1()
+                            .border_color(p.line),
+                    )
+                    .child(minimap),
             );
         }
         let mut footer = row()
@@ -993,19 +1581,41 @@ impl Render for CodeView {
                 .h(px(24.)),
             );
         } else {
-            footer = footer.child(label("⌘ 悬停预览 · 点击跳转", p.faint, 11.).truncate());
+            footer = footer.child(label("单击选中高亮 · ⌘悬停预览 · ⌘点击跳转", p.faint, 11.).truncate());
         }
         col()
             .size_full()
             .bg(p.canvas)
             .text_color(p.text)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, _, _, cx| {
+                    let cleared_sel = v.selected_word.take().is_some();
+                    if cleared_sel {
+                        v.selected_rows = Rc::default();
+                    }
+                    let cleared_link = v.link.take().is_some();
+                    if cleared_link {
+                        cx.emit(Inspect::Leave);
+                    }
+                    if cleared_sel || cleared_link {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|v, _, _, cx| v.finish_resize(cx)),
+                cx.listener(|v, _, _, cx| {
+                    v.finish_resize(cx);
+                    v.finish_scrub(cx);
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|v, _, _, cx| v.finish_resize(cx)),
+                cx.listener(|v, _, _, cx| {
+                    v.finish_resize(cx);
+                    v.finish_scrub(cx);
+                }),
             )
             .child(surface)
             .child(footer)
@@ -1014,7 +1624,40 @@ impl Render for CodeView {
 
 #[cfg(test)]
 mod tests {
-    use super::{column_slice, columns, original_byte};
+    use super::{
+        MARK_ADD, MARK_DEL, build_minimap_marks, column_slice, columns, merge_interval,
+        minimap_thumb, original_byte, word_ranges,
+    };
+    use crate::compare::Comparison;
+    #[test]
+    fn word_ranges_match_whole_words_only_when_requested() {
+        let line = "const foo = fooBar + foo(bar) + _foo;";
+        assert_eq!(
+            word_ranges(line, 0..line.len(), "foo", true),
+            vec![6..9, 21..24]
+        );
+        assert_eq!(
+            word_ranges(line, 0..line.len(), "foo", false),
+            vec![6..9, 12..15, 21..24, 33..36]
+        );
+    }
+    #[test]
+    fn minimap_marks_coalesce_and_track_sides() {
+        let diff = Comparison::build("a\nb\nc\nd\n", "a\nB\nC\nd\ne\n");
+        let marks = build_minimap_marks(&diff);
+        assert_eq!(marks, vec![(1, 3, MARK_DEL | MARK_ADD), (4, 5, MARK_ADD)]);
+        let deleted = Comparison::build("a\nb\nc\n", "a\nc\n");
+        assert_eq!(build_minimap_marks(&deleted), vec![(1, 2, MARK_DEL)]);
+        let mut merged = Vec::new();
+        merge_interval(&mut merged, 10., 12.5);
+        merge_interval(&mut merged, 12.8, 15.0);
+        merge_interval(&mut merged, 30., 32.5);
+        assert_eq!(merged, vec![(10., 15.0), (30., 32.5)]);
+        assert_eq!(minimap_thumb(10, 20., 0., 100.), (0., 100.));
+        assert_eq!(minimap_thumb(100, 10., 0., 200.), (0., 20.));
+        assert_eq!(minimap_thumb(100, 10., 90., 200.), (180., 20.));
+        assert_eq!(minimap_thumb(10_000, 10., 5_000., 200.).1, 18.);
+    }
     #[test]
     fn preview_offsets_match_snapshot_line_numbers_including_empty_lines() {
         for input in ["", "\n", "\r\n", "\n\n\n", "🌟\n王\n\n", "a\r\n\t😁\nb"] {

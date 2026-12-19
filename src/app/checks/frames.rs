@@ -50,6 +50,47 @@ pub(super) async fn exercise(ui: &Ui) {
         return;
     }
     ui.capture("home");
+    // Exercise bilingual onboarding guide and persisted first-run marker.
+    ui.read(|v, _| assert!(!v.store.is_onboarded()));
+    ui.tap("onboarding");
+    ui.capture("onboarding-zh");
+    ui.tap("onboard-lang-en");
+    ui.capture("onboarding-en");
+    ui.tap("onboard-next");
+    ui.tap("onboard-next");
+    ui.capture("onboarding-keys");
+    ui.tap("onboard-done");
+    ui.read(|v, _| assert!(v.dialog.is_none() && v.store.is_onboarded()));
+    // Render integrations dialog with synthetic Orca/Herdr rows (no real host scan).
+    ui.act(|v, _, _| {
+        v.dialog(Dialog::Integrations {
+            source: None,
+            items: vec![
+                prouse::integrations::ExternalWorkspace {
+                    source: prouse::integrations::SourceApp::Orca,
+                    name: "demo-shop".into(),
+                    path: PathBuf::from("/tmp/demo-shop"),
+                    detail: "主工作树 · main".into(),
+                    has_drafts: true,
+                },
+                prouse::integrations::ExternalWorkspace {
+                    source: prouse::integrations::SourceApp::Herdr,
+                    name: "search-api".into(),
+                    path: PathBuf::from("/tmp/search-api"),
+                    detail: "活跃终端目录".into(),
+                    has_drafts: false,
+                },
+            ],
+            notes: vec![],
+            loading: false,
+        });
+    });
+    ui.capture("integrations");
+    ui.tap("int-orca");
+    ui.tap("int-herdr");
+    ui.tap("int-all");
+    ui.tap("dismiss");
+    ui.read(|v, _| assert!(v.dialog.is_none()));
     ui.tap("example");
     ui.until(|v| v.opening.is_none()).await;
     ui.read(|v, _| {
@@ -118,11 +159,37 @@ pub(super) async fn exercise(ui: &Ui) {
     let t = ui.get("timer.ts");
     ui.file("m-retry", &t, Some((1, 62))).await;
     ui.capture("dark");
+    // Overview minimap must sit to the right of code and scrub on click.
+    let map = ui.frame(|w, _| w.qa_rect(&"diff-minimap".into()).expect("missing diff-minimap"));
+    let before_top = ui.code(|c| c.top());
+    ui.click(f32::from(map.center().x), f32::from(map.top()) + 8.);
+    ui.draw();
+    let after_top = ui.code(|c| c.top());
+    assert!(
+        after_top < before_top,
+        "minimap click should scroll up: {before_top} -> {after_top}"
+    );
+    ui.click(f32::from(map.center().x), f32::from(map.bottom()) - 8.);
+    ui.draw();
+    assert!(ui.code(|c| c.top()) > after_top);
+    ui.file("m-retry", &t, Some((1, 62))).await;
     ui.act(|v, w, cx| v.style(14, Some(false), w, cx));
     ui.capture("light");
-    ui.tree_action("toggle-left");
+    ui.tap("collapse-left");
+    ui.read(|v, _| assert!(v.session().hidden));
     ui.capture("hidden");
-    ui.tree_action("toggle-left");
+    ui.key("cmd-b");
+    ui.read(|v, _| assert!(!v.session().hidden));
+    ui.key("cmd-shift-enter");
+    ui.read(|v, _| assert!(v.zen && v.sidebar_width(1366.) == 0. && v.explorer_width(1366.) == 0.));
+    ui.capture("zen");
+    // Esc exits zen mode without closing the current diff file.
+    ui.key("escape");
+    ui.read(|v, _| assert!(!v.zen && v.selection.file.is_some()));
+    ui.tap("toggle-zen");
+    ui.read(|v, _| assert!(v.zen));
+    ui.tap("exit-zen");
+    ui.read(|v, _| assert!(!v.zen && v.selection.file.is_some()));
     ui.tap("overview");
     ui.overview();
     ui.tree_action("mark-all");
@@ -706,7 +773,16 @@ impl Ui {
         });
         self.tap("refresh-drafts");
         self.until(|v| v.opening.is_none()).await;
-        self.key("escape");
+        // A plain folder without .prouse/ drafts can be opened directly as a workspace.
+        self.tap("open-folder");
+        self.until(|v| v.opening.is_none() && !v.browse.scanning())
+            .await;
+        self.read(|v, _| {
+            assert!(v.book().ephemeral && v.session().mode == Mode::Flat);
+            assert_eq!(v.session().workspace.as_ref(), Some(&parent.join("unprepared")));
+        });
+        self.capture("folder-mode");
+        self.tap("library");
         let multiple = parent.join("multiple");
         self.import(&multiple).await;
         let idx = self.read(|v, _| {
@@ -794,7 +870,45 @@ impl Ui {
             let hit = self.rect(("source-line", row * 2 + side));
             point(hit.left() + px(offset), hit.center().y)
         };
+        // Plain single-click / double-click selects the word and highlights matches, never jumps or peeks.
         let pos = point_for(1, 1, 86.);
+        self.move_mouse(pos, false, false);
+        self.press(pos, false, 1, false);
+        self.press(pos, false, 1, true);
+        self.read(|v, _| assert!(!v.browse.peek_open() && v.browse.history.is_empty()));
+        assert_eq!(self.code(|c| c.selected_word().map(str::to_owned)), Some("formatName".into()));
+        self.capture("select-highlight");
+        self.press(pos, false, 2, false);
+        self.press(pos, false, 2, true);
+        self.read(|v, _| assert!(!v.browse.peek_open() && v.browse.history.is_empty()));
+        assert_eq!(self.code(|c| c.selected_word().map(str::to_owned)), Some("formatName".into()));
+        // Command+F inside code opens the find bar prefilled with the selected word.
+        self.key("cmd-f");
+        self.read(|v, _| assert!(v.in_find_open));
+        assert_eq!(self.code(|c| c.find_status()), (1, 4));
+        self.capture("in-find");
+        self.tap("find-next");
+        assert_eq!(self.code(|c| c.find_status()), (2, 4));
+        self.tap("find-prev");
+        assert_eq!(self.code(|c| c.find_status()), (1, 4));
+        self.tap("find-case");
+        assert_eq!(self.code(|c| c.find_status()), (1, 4));
+        self.act(|v, w, cx| {
+            v.in_find
+                .update(cx, |s, cx| s.set_value("formatname", w, cx))
+        });
+        assert_eq!(self.code(|c| c.find_status()), (0, 0));
+        self.tap("find-case");
+        assert_eq!(self.code(|c| c.find_status()), (1, 4));
+        self.key("escape");
+        self.read(|v, _| assert!(!v.in_find_open && matches!(v.pane, Pane::Code(_))));
+        assert_eq!(self.code(|c| c.find_status()), (0, 0));
+        // Clicking blank line clears the selected word highlight.
+        let blank = point_for(1, 3, 20.);
+        self.press(blank, false, 1, false);
+        self.press(blank, false, 1, true);
+        assert_eq!(self.code(|c| c.selected_word().map(str::to_owned)), None);
+        // Only Command-hover previews definitions and Command-click jumps.
         self.move_mouse(pos, false, false);
         self.modifiers(true);
         self.until(|v| v.browse.previewed().is_some()).await;
@@ -816,9 +930,40 @@ impl Ui {
         self.press(pos, true, 1, true);
         self.modifiers(false);
         self.until(|v| v.browse.history.len() == 1).await;
+        self.read(|v, cx| {
+            assert_eq!(
+                v.browse.path_field.read(cx).value().as_ref(),
+                "src/shared/format.ts:2"
+            );
+        });
+        self.tap("copy-source-path");
+        self.read(|v, _| assert_eq!(v.message, "已复制路径与行号"));
         self.capture("jump");
+        self.tap("dismiss");
+        // Command palette (⌘⇧P) opens, filters, navigates, executes actions, and closes cleanly.
+        self.key("cmd-shift-p");
+        self.read(|v, _| assert!(v.palette_open));
+        self.capture("palette");
+        self.act(|v, w, cx| {
+            v.palette_field
+                .update(cx, |s, cx| s.set_value("禅模式", w, cx))
+        });
+        self.key("enter");
+        self.read(|v, _| assert!(!v.palette_open && v.zen));
+        // Esc pops jumped source history first, then exits zen mode on the next Esc.
         self.key("escape");
-        self.read(|v, _| assert!(v.browse.history.is_empty() && matches!(v.pane, Pane::Code(_))));
+        self.read(|v, _| assert!(v.browse.history.is_empty() && v.zen));
+        self.key("escape");
+        self.read(|v, _| assert!(!v.zen && matches!(v.pane, Pane::Code(_))));
+        self.key("cmd-shift-p");
+        self.read(|v, _| assert!(v.palette_open));
+        self.act(|v, w, cx| {
+            v.palette_field
+                .update(cx, |s, cx| s.set_value("终端重开", w, cx))
+        });
+        self.key("enter");
+        self.read(|v, _| assert!(!v.palette_open && v.message.contains("prouse")));
+        self.tap("dismiss");
         let pos = point_for(0, 2, 92.);
         self.move_mouse(pos, true, false);
         self.press(pos, true, 1, false);
@@ -860,6 +1005,18 @@ impl Ui {
                     && matches!(v.pane, Pane::Code(_))
             )
         });
+        // Marking the final file in a subfolder auto-collapses that subfolder only.
+        self.tap(("leaf-read", self.leaf("src/search/results/list/scroll.ts")));
+        self.tap(("leaf-read", self.leaf("src/search/results/list/size.ts")));
+        self.read(|v, _| {
+            assert!(!v.explorer.rows.iter().any(|r| r.path.ends_with("scroll.ts")));
+            assert!(v.explorer.rows.iter().any(|r| r.path == "src/search/results/list" && r.folder == Some(false)));
+            assert!(v.explorer.rows.iter().any(|r| r.path == "src/search/results" && r.folder == Some(true)));
+        });
+        // Reopen and restore unread flags before the remaining checks.
+        self.tap(("leaf", self.leaf("src/search/results/list")));
+        self.tap(("leaf-read", self.leaf("src/search/results/list/scroll.ts")));
+        self.tap(("leaf-read", self.leaf("src/search/results/list/size.ts")));
         self.tap(("leaf-read", self.leaf("src/search/index.ts")));
         assert_eq!(self.read(|v, _| v.session().read_file_ids.len()), 1);
         self.tap(("feature", 1usize));

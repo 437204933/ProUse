@@ -20,6 +20,8 @@ use std::{path::PathBuf, time::Duration};
 mod browse;
 mod dialog;
 mod explorer;
+mod onboarding;
+mod palette;
 mod preview;
 mod reading;
 use dialog::Dialog;
@@ -65,6 +67,14 @@ pub struct Reader {
     dragging: bool,
     right_drag: bool,
     editing: bool,
+    zen: bool,
+    in_find_open: bool,
+    in_find: Entity<InputState>,
+    in_find_case: bool,
+    palette_open: bool,
+    palette_field: Entity<InputState>,
+    palette_index: usize,
+    palette_scroll: ScrollHandle,
     browse: browse::Browse,
     explorer: explorer::Explorer,
     nav: Option<usize>,
@@ -77,7 +87,12 @@ pub struct Reader {
     ignored_files: usize,
 }
 impl Reader {
-    pub fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Store,
+        show_onboarding: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
         let search = cx.new(|cx| {
@@ -100,6 +115,35 @@ impl Reader {
             }
         })
         .detach();
+        let in_find = cx.new(|cx| {
+            InputState::new(window, cx)
+                .validate(|text, _| !text.contains(['\n', '\r']))
+                .placeholder("查找当前文件  ⌘F")
+        });
+        cx.subscribe(&in_find, |v, field, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                let query = field.read(cx).value().to_string();
+                let sensitive = v.in_find_case;
+                if let Some(code) = v.active_code().cloned() {
+                    code.update(cx, |c, cx| c.set_find(&query, sensitive, cx));
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        let palette_field = cx.new(|cx| {
+            InputState::new(window, cx)
+                .validate(|text, _| !text.contains(['\n', '\r']))
+                .placeholder("输入命令或快捷键（例如：重开、终端、禅模式、搜索）")
+        });
+        cx.subscribe(&palette_field, |v, _, event: &InputEvent, cx| {
+            if let InputEvent::Change = event {
+                v.palette_index = 0;
+                v.palette_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |v, w, cx| {
             if v.book.as_ref().is_none_or(|b| b.session.dark.is_none()) {
                 Theme::sync_system_appearance(Some(w), cx);
@@ -116,6 +160,14 @@ impl Reader {
             Ok(r) => (r, String::new()),
             Err(e) => (vec![], format!("{e:#}")),
         };
+        let initial_dialog = if show_onboarding && failure.is_empty() && !store.is_onboarded() {
+            Some(Dialog::Onboarding {
+                step: 0,
+                lang: onboarding::Lang::Zh,
+            })
+        } else {
+            None
+        };
         Self {
             store,
             book: None,
@@ -128,7 +180,7 @@ impl Reader {
             save_error: String::new(),
             message: String::new(),
             sequence: 0,
-            dialog: None,
+            dialog: initial_dialog,
             validation: String::new(),
             chosen: Ids::new(),
             merge_groups: Ids::new(),
@@ -143,6 +195,14 @@ impl Reader {
             dragging: false,
             right_drag: false,
             editing: false,
+            zen: false,
+            in_find_open: false,
+            in_find,
+            in_find_case: false,
+            palette_open: false,
+            palette_field,
+            palette_index: 0,
+            palette_scroll: ScrollHandle::new(),
             browse: browse::Browse::new(window, cx),
             explorer: explorer::Explorer::default(),
             nav: None,
@@ -263,6 +323,7 @@ impl Reader {
     }
     fn clear_pane(&mut self) {
         self.browse.clear();
+        self.in_find_open = false;
         self.selection.set(None);
         self.pane = Pane::Overview;
         self.detail_handle = ScrollHandle::new();
@@ -287,6 +348,9 @@ impl Reader {
         self.validation.clear();
     }
     fn close_dialog(&mut self) {
+        if matches!(self.dialog, Some(Dialog::Onboarding { .. })) {
+            let _ = self.store.mark_onboarded();
+        }
         self.dialog = None;
         self.validation.clear();
     }
@@ -336,6 +400,62 @@ impl Reader {
         })
         .detach();
     }
+    pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.opening.is_some() {
+            self.toast("还在检查上一份阅读包，请稍后重新打开", cx);
+            return;
+        }
+        if !self.persist(cx) {
+            return;
+        }
+        self.dragging = false;
+        self.browse.pause_navigation();
+        self.opening = Some(path.clone());
+        self.retry = None;
+        self.failure.clear();
+        self.close_dialog();
+        let handle = self.window;
+        let job = cx
+            .background_executor()
+            .spawn(async move { Book::workspace_only(&path) });
+        cx.spawn(async move |v, cx| {
+            let result = job.await;
+            let _ = handle.update(cx, |_, window, cx| {
+                v.update(cx, |v, cx| {
+                    v.opening.take();
+                    match result {
+                        Ok(b) => {
+                            v.reset_pane(cx);
+                            v.browse.reset();
+                            v.browse
+                                .field
+                                .update(cx, |field, cx| field.set_value("", window, cx));
+                            v.explorer = explorer::Explorer::default();
+                            v.editing = false;
+                            v.zen = false;
+                            let workspace = b.session.workspace.clone();
+                            v.book = Some(b);
+                            v.browse.catalog = std::sync::Arc::new(Catalog::new(v.snap()));
+                            v.scan_workspace(workspace, cx);
+                            v.chosen.clear();
+                            v.merge_groups.clear();
+                            v.message.clear();
+                            v.clear_filter(window, cx);
+                            v.focus.focus(window);
+                            Self::appearance(v.session().dark, window, cx);
+                            v.tree_handle = ScrollHandle::new();
+                        }
+                        Err(err) => {
+                            v.failure = format!("无法打开工作区 · {err:#}");
+                        }
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     pub fn import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.opening.is_some() {
             self.toast("还在检查上一份阅读包，请稍后重新打开", cx);
@@ -373,6 +493,7 @@ impl Reader {
                             v.browse.field.update(cx,|field,cx|field.set_value("",window,cx));
                             v.explorer = explorer::Explorer::default();
                             v.editing = false;
+                            v.zen = false;
                             let workspace = root.or_else(|| b.session.workspace.clone());
                             v.book = Some(*b);
                             v.browse.catalog = std::sync::Arc::new(Catalog::new(v.snap()));
@@ -403,6 +524,161 @@ impl Reader {
         .detach();
         cx.notify();
     }
+    pub(super) fn open_in_find(
+        &mut self,
+        code: &Entity<CodeView>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_open = self.in_find_open;
+        self.in_find_open = true;
+        if !was_open
+            && let Some(word) = code.read(cx).selected_word().map(str::to_owned)
+        {
+            let sensitive = self.in_find_case;
+            if self.in_find.read(cx).value().as_ref() == word.as_str() {
+                code.update(cx, |c, cx| c.set_find(&word, sensitive, cx));
+            } else {
+                self.in_find
+                    .update(cx, |field, cx| field.set_value(word, w, cx));
+            }
+        } else {
+            let query = self.in_find.read(cx).value().to_string();
+            let sensitive = self.in_find_case;
+            if !query.is_empty() {
+                code.update(cx, |c, cx| c.set_find(&query, sensitive, cx));
+            }
+        }
+        self.in_find.update(cx, |field, cx| field.focus(w, cx));
+        cx.notify();
+    }
+    pub(super) fn close_in_find(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.in_find_open = false;
+        if let Some(code) = self.active_code().cloned() {
+            code.update(cx, |c, cx| c.clear_find(cx));
+        }
+        self.focus.focus(w);
+        cx.notify();
+    }
+    pub(super) fn find_bar(&self, code: &Entity<CodeView>, cx: &Context<Self>) -> Stateful<Div> {
+        let p = self.p;
+        let query = self.in_find.read(cx).value().to_string();
+        let (idx, total) = code.read(cx).find_status();
+        let status = if query.is_empty() {
+            String::new()
+        } else if total == 0 {
+            "无匹配".into()
+        } else {
+            format!("{idx} / {total}")
+        };
+        row()
+            .id("in-find-bar")
+            .flex_none()
+            .h(px(38.))
+            .px_2()
+            .gap_2()
+            .bg(p.panel)
+            .border_b_1()
+            .border_color(p.line)
+            .child(
+                div()
+                    .flex_1()
+                    .max_w(px(340.))
+                    .min_w(px(120.))
+                    .on_action(cx.listener(|v, _: &gpui_component::input::Enter, _, cx| {
+                        cx.stop_propagation();
+                        if let Some(code) = v.active_code().cloned() {
+                            code.update(cx, |c, cx| c.step_find(true, cx));
+                        }
+                        cx.notify();
+                    }))
+                    .child(Input::new(&self.in_find).cleanable(true)),
+            )
+            .when(!status.is_empty(), |el| {
+                el.child(
+                    label(status, if total == 0 { p.danger } else { p.weak }, 12.)
+                        .flex_none()
+                        .min_w(px(44.)),
+                )
+            })
+            .child(self.btn(
+                "find-case",
+                "Aa",
+                if self.in_find_case {
+                    Kind::On
+                } else {
+                    Kind::Quiet
+                },
+                cx,
+                |v, _, cx| {
+                    v.in_find_case = !v.in_find_case;
+                    let query = v.in_find.read(cx).value().to_string();
+                    let sensitive = v.in_find_case;
+                    if let Some(code) = v.active_code().cloned() {
+                        code.update(cx, |c, cx| c.set_find(&query, sensitive, cx));
+                    }
+                },
+            ))
+            .child(self.btn(
+                "find-prev",
+                "↑",
+                if total == 0 {
+                    Kind::Disabled
+                } else {
+                    Kind::Quiet
+                },
+                cx,
+                |v, _, cx| {
+                    if let Some(code) = v.active_code().cloned() {
+                        code.update(cx, |c, cx| c.step_find(false, cx));
+                    }
+                },
+            ))
+            .child(self.btn(
+                "find-next",
+                "↓",
+                if total == 0 {
+                    Kind::Disabled
+                } else {
+                    Kind::Quiet
+                },
+                cx,
+                |v, _, cx| {
+                    if let Some(code) = v.active_code().cloned() {
+                        code.update(cx, |c, cx| c.step_find(true, cx));
+                    }
+                },
+            ))
+            .child(spacer())
+            .child(self.btn("find-close", "×", Kind::Quiet, cx, |v, w, cx| {
+                v.close_in_find(w, cx)
+            }))
+    }
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.book.is_none() || self.session().mode == Mode::Draft {
+            return;
+        }
+        if self.zen {
+            self.zen = false;
+            self.state().hidden = false;
+        } else {
+            self.state().hidden = !self.session().hidden;
+        }
+        self.persist(cx);
+        cx.notify();
+    }
+    fn toggle_zen(&mut self, cx: &mut Context<Self>) {
+        if self.book.is_none() || self.session().mode == Mode::Draft {
+            return;
+        }
+        self.browse.leave();
+        if let Some(code) = self.active_code().cloned() {
+            code.update(cx, |c, cx| c.clear_peek(cx));
+        }
+        self.dragging = false;
+        self.zen = !self.zen;
+        cx.notify();
+    }
     fn home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.persist(cx) {
             self.reset_pane(cx);
@@ -410,6 +686,7 @@ impl Reader {
             self.browse.reset();
             self.explorer = explorer::Explorer::default();
             self.editing = false;
+            self.zen = false;
             self.book = None;
             Self::appearance(None, w, cx);
             self.close_dialog();
@@ -431,6 +708,9 @@ impl Reader {
         self.explorer.reset();
         self.editing = false;
         f(self.state());
+        if self.session().mode == Mode::Draft {
+            self.zen = false;
+        }
         self.align_scope();
         self.tree_handle = ScrollHandle::new();
         self.persist(cx);
@@ -552,8 +832,18 @@ impl Reader {
         }
         let key = e.keystroke.key.as_str();
         if key == "escape" {
-            if self.dialog.is_some() {
+            if self.palette_open {
+                self.close_palette(w, cx);
+            } else if self.dialog.is_some() {
                 self.close_dialog();
+            } else if self.browse.dismiss_peek() {
+                if let Some(code) = self.active_code().cloned() {
+                    code.update(cx, |c, cx| c.clear_peek(cx));
+                }
+            } else if self.in_find_open {
+                self.close_in_find(w, cx);
+            } else if self.browse.path_field.read(cx).focus_handle(cx).is_focused(w) {
+                self.focus.focus(w);
             } else if self.browse.back() {
                 // The original comparison is kept mounted in memory.
             } else if self.explorer.finding {
@@ -561,6 +851,8 @@ impl Reader {
                 self.clear_path(w, cx);
             } else if self.search.read(cx).focus_handle(cx).is_focused(w) {
                 self.focus.focus(w);
+            } else if self.zen {
+                self.zen = false;
             } else if self.selection.file.is_some() {
                 self.reset_pane(cx);
                 self.explorer.reset();
@@ -771,6 +1063,28 @@ impl Reader {
                                 )
                                 .h(px(36.))
                                 .px_4(),
+                            )
+                            .child(
+                                self.btn(
+                                    "import-external",
+                                    "从 Orca / Herdr 导入",
+                                    Kind::Normal,
+                                    cx,
+                                    |v, _, cx| v.open_integrations(cx),
+                                )
+                                .h(px(36.))
+                                .px_4(),
+                            )
+                            .child(
+                                self.btn(
+                                    "onboarding",
+                                    "新手引导",
+                                    Kind::Quiet,
+                                    cx,
+                                    |v, _, _| v.open_onboarding(onboarding::Lang::Zh),
+                                )
+                                .h(px(36.))
+                                .px_3(),
                             ),
                     )
                     .child(recent),
@@ -819,6 +1133,56 @@ impl Reader {
             .child(self.btn("library", "‹ 最近", Kind::Quiet, cx, |v, w, cx| {
                 v.home(w, cx)
             }))
+            .when(!draft, |el| {
+                let left_hidden = s.hidden;
+                el.child(div().w(px(1.)).h(px(18.)).bg(p.line))
+                    .child(
+                        row()
+                            .id("toggle-sidebar")
+                            .flex_none()
+                            .size(px(28.))
+                            .rounded_md()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(!left_hidden, |el| el.bg(p.accent_bg))
+                            .hover(move |s| s.bg(p.raised))
+                            .child(explorer::glyph(
+                                explorer::Glyph::Sidebar,
+                                if left_hidden { p.weak } else { p.accent },
+                            ))
+                            .tooltip(move |w, cx| {
+                                gpui_component::tooltip::Tooltip::new(if left_hidden {
+                                    "显示功能点  ⌘B"
+                                } else {
+                                    "收起功能点  ⌘B"
+                                })
+                                .build(w, cx)
+                            })
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.focus.focus(w);
+                                v.toggle_sidebar(cx);
+                            })),
+                    )
+                    .child(
+                        row()
+                            .id("toggle-zen")
+                            .flex_none()
+                            .size(px(28.))
+                            .rounded_md()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.raised))
+                            .child(explorer::glyph(explorer::Glyph::Zen, p.weak))
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("禅模式（全屏看 Diff）  ⌘⇧↩")
+                                    .build(w, cx)
+                            })
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.focus.focus(w);
+                                v.toggle_zen(cx);
+                            })),
+                    )
+            })
             .child(div().w(px(1.)).h(px(18.)).bg(p.line))
             .child(
                 col()
@@ -837,7 +1201,7 @@ impl Reader {
                         .truncate(),
                     ),
             )
-            .when(self.snap().features.active(), |el| {
+            .when(!self.book().ephemeral && self.snap().features.active(), |el| {
                 el.child(
                     self.btn(
                         "features-only",
@@ -863,30 +1227,60 @@ impl Reader {
                 )
             })
             .when(!draft, |el| {
-                el.child(
-                    col()
-                        .w(px(88.))
-                        .flex_none()
-                        .gap_1()
-                        .mx_2()
-                        .child(strong(format!("已读 {n} / {total}"), p.weak, 12.).truncate())
-                        .child(
-                            div().w_full().h(px(3.)).bg(p.raised).rounded_full().child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(n as f32 / total.max(1) as f32))
-                                    .rounded_full()
-                                    .bg(p.good),
-                            ),
-                        ),
-                )
-                .child(self.btn(
-                    "search-code",
-                    "搜索代码  ⌘⇧F",
-                    Kind::Quiet,
-                    cx,
-                    |v, w, cx| v.show_search(w, cx),
-                ))
+                let bound = s.workspace.clone();
+                let ws_button = if let Some(root) = bound {
+                    let name = root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| "工作区".into());
+                    let hint = format!("已关联工作区：{}  ·  点击切换", root.display());
+                    self.btn("workspace-chip", name, Kind::Normal, cx, |v, _, cx| {
+                        v.bind_workspace(cx)
+                    })
+                    .max_w(px(120.))
+                    .overflow_hidden()
+                    .tooltip(move |w, cx| {
+                        gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
+                    })
+                } else {
+                    self.btn("bind-workspace", "关联工作区", Kind::On, cx, |v, _, cx| {
+                        v.bind_workspace(cx)
+                    })
+                    .tooltip(|w, cx| {
+                        gpui_component::tooltip::Tooltip::new(
+                            "绑定本地项目文件夹，支持跨文件定义跳转与全库搜索",
+                        )
+                        .build(w, cx)
+                    })
+                };
+                el.child(ws_button)
+                    .when(!self.book().ephemeral, |el| {
+                        el.child(
+                            col()
+                                .w(px(88.))
+                                .flex_none()
+                                .gap_1()
+                                .mx_2()
+                                .child(strong(format!("已读 {n} / {total}"), p.weak, 12.).truncate())
+                                .child(
+                                    div().w_full().h(px(3.)).bg(p.raised).rounded_full().child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(n as f32 / total.max(1) as f32))
+                                            .rounded_full()
+                                            .bg(p.good),
+                                    ),
+                                ),
+                        )
+                    })
+                    .child(self.btn(
+                        "search-code",
+                        "搜索代码  ⌘⇧F",
+                        Kind::Quiet,
+                        cx,
+                        |v, w, cx| v.show_search(w, cx),
+                    ))
             })
             .when(draft && self.editing, |el| {
                 el.child(self.btn(
@@ -1047,10 +1441,15 @@ impl Render for Reader {
                         if !v.editing {
                             return;
                         }
+                        v.search.update(cx, |s, cx| s.focus(w, cx));
+                    } else if v.search.read(cx).focus_handle(cx).is_focused(w) {
+                        v.search.update(cx, |s, cx| s.focus(w, cx));
+                    } else if let Some(code) = v.active_code().cloned() {
+                        v.open_in_find(&code, w, cx);
                     } else {
                         v.explorer.finding = true;
+                        v.search.update(cx, |s, cx| s.focus(w, cx));
                     }
-                    v.search.update(cx, |s, cx| s.focus(w, cx));
                     cx.notify();
                 }
             }))
@@ -1061,6 +1460,21 @@ impl Render for Reader {
                     && v.session().mode != Mode::Draft
                 {
                     v.show_search(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &crate::Palette, w, cx| {
+                if v.opening.is_none() && v.dialog.is_none() {
+                    v.toggle_palette(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &crate::ToggleSidebar, _, cx| {
+                if v.opening.is_none() && v.dialog.is_none() {
+                    v.toggle_sidebar(cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &crate::ToggleZen, _, cx| {
+                if v.opening.is_none() && v.dialog.is_none() {
+                    v.toggle_zen(cx);
                 }
             }))
             .on_modifiers_changed(cx.listener(|v, e: &ModifiersChangedEvent, _, cx| {
@@ -1088,11 +1502,15 @@ impl Render for Reader {
                 }
                 // Track the central split across both sidebars, even when
                 // a fast drag leaves the comparison before the next frame.
-                if let Some(view) = v.active_code().cloned()
-                    && view.read(cx).dragging_split()
-                {
-                    view.update(cx, |code, cx| code.drag_split(e, cx));
-                    return;
+                if let Some(view) = v.active_code().cloned() {
+                    if view.read(cx).dragging_split() {
+                        view.update(cx, |code, cx| code.drag_split(e, cx));
+                        return;
+                    }
+                    if view.read(cx).dragging_minimap() {
+                        view.update(cx, |code, cx| code.drag_minimap(e, cx));
+                        return;
+                    }
                 }
                 if v.dragging && v.book.is_some() {
                     if e.pressed_button != Some(MouseButton::Left) {
@@ -1122,7 +1540,7 @@ impl Render for Reader {
                     }
                 }),
             );
-        if self.book.is_some() {
+        if self.book.is_some() && !self.zen {
             root = root.child(self.header(cx));
         }
         root = root.child(self.notices(cx));
@@ -1155,13 +1573,17 @@ impl Render for Reader {
         } else {
             root = root.child(self.reading(w, cx));
             if self.dialog.is_none()
-                && let Some(pop) = self.peek(w)
+                && !self.palette_open
+                && let Some(pop) = self.peek(w, cx)
             {
                 root = root.child(pop);
             }
         }
         if let Some(d) = &self.dialog {
             root = root.child(self.render_dialog(d, w, cx));
+        }
+        if self.palette_open {
+            root = root.child(self.render_palette(cx));
         }
         if self.opening.is_some() {
             root = root.child(

@@ -1,17 +1,19 @@
 //! Read-only source lookup. The version of a changed file always comes from the
 //! selected snapshot side. Unchanged workspace matches are labelled separately.
 use crate::{
-    model::{Snapshot, blob, relative},
-    workspace::Workspace,
+    model::{Snapshot, blob},
+    resolve::TsIndex,
+    workspace::{Workspace, is_package_path},
 };
 use anyhow::{Context, Result, ensure};
 use regex::{Regex, RegexBuilder};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::PathBuf,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -246,6 +248,7 @@ pub struct Catalog {
     folder: PathBuf,
     versions: [BTreeMap<String, String>; 2],
     pub workspace: Option<Arc<Workspace>>,
+    ts_indexes: [Arc<OnceLock<TsIndex>>; 3],
 }
 
 impl Catalog {
@@ -262,6 +265,25 @@ impl Catalog {
             }
         }
         catalog
+    }
+    pub fn set_workspace(&mut self, workspace: Option<Arc<Workspace>>) {
+        self.workspace = workspace;
+        self.ts_indexes = Default::default();
+    }
+    fn ts_slot(origin: Origin) -> usize {
+        match origin {
+            Origin::Before => 0,
+            Origin::After => 1,
+            Origin::Workspace => 2,
+        }
+    }
+    fn ts_index(&self, origin: Origin) -> &TsIndex {
+        self.ts_indexes[Self::ts_slot(origin)].get_or_init(|| {
+            let paths: BTreeSet<&str> = self.project_paths(origin).collect();
+            TsIndex::build(paths, |p| {
+                self.source(origin, p).and_then(|s| self.read(&s).ok())
+            })
+        })
     }
     pub fn paths(&self, origin: Origin) -> Box<dyn Iterator<Item = &str> + '_> {
         if let Some(side) = origin.side() {
@@ -281,10 +303,12 @@ impl Catalog {
                 .context("当前版本不包含这个文件")?;
             blob(&self.folder, h, true)?
         } else {
-            self.workspace
-                .as_ref()
-                .context("尚未关联工作区")?
-                .read(&s.path)?
+            let ws = self.workspace.as_ref().context("尚未关联工作区")?;
+            if is_package_path(&s.path) {
+                ws.read_package_file(&s.path)?
+            } else {
+                ws.read(&s.path)?
+            }
         };
         ensure!(!bytes.contains(&0), "二进制文件，无法显示文本");
         String::from_utf8(bytes).context("非 UTF-8 文件，无法显示文本")
@@ -389,51 +413,22 @@ impl Catalog {
     }
 
     fn resolve_path(&self, from: &Source, raw: &str) -> Option<Source> {
-        let path = raw.split(['?', '#']).next().unwrap_or_default();
-        if path.is_empty() || path.contains([':', '\\']) || path.starts_with("//") {
-            return None;
-        }
-        let mut roots: Vec<String> = vec![];
-        let parent = from.path.rsplit_once('/').map_or("", |(parent, _)| parent);
-        if path.starts_with('.') {
-            roots.push(join(parent, path)?);
-        } else if let Some(tail) = path.strip_prefix("@/").or_else(|| path.strip_prefix("~/")) {
-            roots.push(join("src", tail)?);
-            if let Some(near) = join("", tail) {
-                roots.push(near);
-            }
+        let exists = |path: &str| self.source(from.version, path).is_some();
+        let resolved =
+            self.ts_index(from.version)
+                .resolve(&from.path, raw, &exists, self.workspace.as_deref())?;
+        if is_package_path(&resolved) {
+            Some(Source {
+                origin: Origin::Workspace,
+                version: from.version,
+                path: resolved,
+            })
         } else {
-            let p = path.trim_start_matches('/');
-            roots.push(join("", p)?);
-            if let Some(near) = join(parent, p) {
-                roots.push(near);
-            }
-            roots.push(join("src", p)?);
+            self.source(from.version, &resolved)
         }
-        for root in roots {
-            let mut candidates = vec![root.clone()];
-            for suffix in [
-                "ts", "tsx", "js", "jsx", "mjs", "mts", "cjs", "vue", "san", "svelte", "json",
-                "css", "scss", "less", "rs", "py", "go", "java", "kt", "swift", "md", "html",
-            ] {
-                candidates.push(format!("{root}.{suffix}"));
-                candidates.push(format!("{root}/index.{suffix}"));
-            }
-            if let Some(stem) = root.strip_suffix(".js") {
-                candidates.extend([format!("{stem}.ts"), format!("{stem}.tsx")]);
-            }
-            candidates.extend([format!("{root}/mod.rs"), format!("{root}/__init__.py")]);
-            for path in candidates {
-                if let Some(dest) = self.source(from.version, &path) {
-                    return Some(dest);
-                }
-            }
-        }
-        None
     }
 
-    /// Follow named barrel exports, including aliases. The depth limit also
-    /// bounds cyclic or hostile imports and keeps a hover inexpensive.
+    /// Follow named, default, and `export *` re-exports, cycle-safe with depth bound.
     fn follow_export(
         &self,
         source: &Source,
@@ -442,56 +437,264 @@ impl Catalog {
         stop: &AtomicBool,
         preview: &mut Option<&mut DefinitionPreview>,
     ) -> Option<Vec<Location>> {
-        static EXPORT: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-            r#"(?m)\bexport\s+(?:type\s+)?\{(?P<names>[\w$\s,]+)\}\s*from\s*["'](?P<path>[^'"\r\n]+)["']"#).unwrap()
-        });
-        let mut path = source.clone();
-        let mut file = std::borrow::Cow::Borrowed(text);
-        let mut symbol = name.to_owned();
         let mut seen = BTreeSet::new();
-        for depth in 0..8 {
-            if stop.load(Ordering::Relaxed) || !seen.insert((path.clone(), symbol.clone())) {
-                return Some(vec![]);
-            }
-            let mut mask = None;
-            let next = EXPORT.captures_iter(&file).find_map(|caps| {
-                let clean = mask.get_or_insert_with(|| mask_literals(&file, &path.path, stop));
-                if *clean.as_bytes().get(caps.get(0)?.start())? == b' ' {
-                    return None;
-                }
-                caps["names"].split(',').find_map(|part| {
-                    let part = part.trim();
-                    let part = part.strip_prefix("type ").unwrap_or(part);
-                    let (from, to) = part.split_once(" as ").unwrap_or((part, part));
-                    (to.trim() == symbol)
-                        .then(|| (caps["path"].to_string(), from.trim().to_string()))
-                })
-            });
-            let Some((raw, remote)) = next else {
-                if depth == 0 {
-                    return None;
-                }
-                let hits = find_definitions(&file, &path, &symbol, &declarations(&symbol)?, stop);
-                if let Some(hit) = hits.first() {
-                    DefinitionPreview::capture(preview, &file, hit.line);
-                }
-                return Some(hits);
-            };
-            let Some(dest) = self.resolve_path(&path, &raw) else {
+        self.follow_export_inner(source, text, name, stop, preview, &mut seen, 0)
+    }
+
+    fn follow_export_inner(
+        &self,
+        source: &Source,
+        text: &str,
+        name: &str,
+        stop: &AtomicBool,
+        preview: &mut Option<&mut DefinitionPreview>,
+        seen: &mut BTreeSet<(Source, String)>,
+        depth: usize,
+    ) -> Option<Vec<Location>> {
+        if stop.load(Ordering::Relaxed)
+            || depth >= 12
+            || !seen.insert((source.clone(), name.to_owned()))
+        {
+            return Some(vec![]);
+        }
+        let view = script_view(text, &source.path);
+        let reexports = parse_reexports(&view, &source.path, stop);
+
+        // 1. Exact named re-export (`export { a as b, default as Foo } from '...'`).
+        if let Some((raw, remote)) = reexports
+            .named
+            .iter()
+            .find(|(_, local, _)| local == name)
+            .map(|(remote, _, raw)| (raw, remote))
+        {
+            let Some(dest) = self.resolve_path(source, raw) else {
                 return Some(vec![]);
             };
             let Ok(data) = self.read(&dest) else {
                 return Some(vec![]);
             };
-            path = dest;
-            file = std::borrow::Cow::Owned(data);
-            symbol = remote;
+            if remote == "*" {
+                DefinitionPreview::capture(preview, &data, 1);
+                return Some(vec![dest.at(1, 0)]);
+            }
+            if let Some(hits) =
+                self.follow_export_inner(&dest, &data, remote, stop, preview, seen, depth + 1)
+            {
+                return Some(hits);
+            }
+            return self.resolve_in_module(&dest, &data, remote, false, stop, preview);
         }
-        Some(vec![])
+
+        // 2. `export default` handling when requested symbol is `default`.
+        if name == "default" {
+            if let Some((ident, _line)) = &reexports.default_ident {
+                let mut hits = find_js_or_regex_definitions(text, source, ident, stop);
+                if !hits.is_empty() {
+                    DefinitionPreview::capture(preview, text, hits[0].line);
+                    return Some(hits);
+                }
+                if let Some(binding) = find_file_binding(&view, &source.path, ident, stop)
+                    && let Some(dest) = self.resolve_path(source, &binding.path)
+                    && let Ok(data) = self.read(&dest)
+                    && let Some(found) = self.follow_export_inner(
+                        &dest,
+                        &data,
+                        &binding.name,
+                        stop,
+                        preview,
+                        seen,
+                        depth + 1,
+                    )
+                    && !found.is_empty()
+                {
+                    return Some(found);
+                }
+                hits = reexports
+                    .default_line
+                    .map(|l| vec![source.clone().at(l, 0)])
+                    .unwrap_or_default();
+                if let Some(hit) = hits.first() {
+                    DefinitionPreview::capture(preview, text, hit.line);
+                    return Some(hits);
+                }
+            } else if let Some(line) = reexports.default_line {
+                DefinitionPreview::capture(preview, text, line);
+                return Some(vec![source.clone().at(line, 0)]);
+            }
+        }
+
+        // 3. Direct declaration inside this file (for depth > 0).
+        if depth > 0 {
+            let hits = find_js_or_regex_definitions(text, source, name, stop);
+            if let Some(hit) = hits.first() {
+                DefinitionPreview::capture(preview, text, hit.line);
+                return Some(hits);
+            }
+        }
+
+        // 4. Barrel star re-exports (`export * from './sub'`, skipping `default`).
+        if name != "default" {
+            let mut saw_cycle = false;
+            for raw in &reexports.stars {
+                let Some(dest) = self.resolve_path(source, raw) else {
+                    continue;
+                };
+                if seen.contains(&(dest.clone(), name.to_owned())) {
+                    saw_cycle = true;
+                    continue;
+                }
+                let Ok(data) = self.read(&dest) else {
+                    continue;
+                };
+                if let Some(found) =
+                    self.follow_export_inner(&dest, &data, name, stop, preview, seen, depth + 1)
+                    && !found.is_empty()
+                {
+                    return Some(found);
+                }
+            }
+            if saw_cycle {
+                return Some(vec![]);
+            }
+        }
+
+        if depth == 0 {
+            None
+        } else {
+            Some(vec![])
+        }
     }
-    /// Resolution is intentionally local. Prefer an explicit import, then a local
-    /// declaration. Never claim a same-name reference is a definition.
+
+    fn resolve_in_module(
+        &self,
+        target: &Source,
+        text: &str,
+        symbol: &str,
+        default_import: bool,
+        stop: &AtomicBool,
+        preview: &mut Option<&mut DefinitionPreview>,
+    ) -> Option<Vec<Location>> {
+        if symbol == "*" {
+            DefinitionPreview::capture(preview, text, 1);
+            return Some(vec![target.clone().at(1, 0)]);
+        }
+        if let Some(loc) = self.follow_export(target, text, symbol, stop, preview) {
+            if !loc.is_empty() {
+                return Some(loc);
+            }
+            if !default_import && is_js_like(&target.path) {
+                return Some(vec![]);
+            }
+        }
+        let matches = find_js_or_regex_definitions(text, target, symbol, stop);
+        if let Some(hit) = matches.first() {
+            DefinitionPreview::capture(preview, text, hit.line);
+            return Some(matches);
+        }
+        if default_import {
+            let reexports = parse_reexports(&script_view(text, &target.path), &target.path, stop);
+            if let Some(ident) = reexports.default_ident.as_ref().map(|(id, _)| id.as_str()) {
+                let hits = find_js_or_regex_definitions(text, target, ident, stop);
+                if let Some(hit) = hits.first() {
+                    DefinitionPreview::capture(preview, text, hit.line);
+                    return Some(hits);
+                }
+                if let Some(binding) =
+                    find_file_binding(&script_view(text, &target.path), &target.path, ident, stop)
+                    && let Some(dest) = self.resolve_path(target, &binding.path)
+                    && let Ok(data) = self.read(&dest)
+                    && let Some(hits) =
+                        self.resolve_in_module(&dest, &data, &binding.name, binding.default, stop, preview)
+                    && !hits.is_empty()
+                {
+                    return Some(hits);
+                }
+            }
+            let line = reexports.default_line.unwrap_or(1);
+            DefinitionPreview::capture(preview, text, line);
+            return Some(vec![target.clone().at(line, 0)]);
+        }
+        // For non-JS/TS modules (e.g. `.less`, `.css`, `.json`), land on line 1.
+        if !is_js_like(&target.path) {
+            DefinitionPreview::capture(preview, text, 1);
+            return Some(vec![target.clone().at(1, 0)]);
+        }
+        None
+    }
+
+    fn resolve_class_member(
+        &self,
+        source: &Source,
+        text: &str,
+        class_name: &str,
+        member: &str,
+        include_self: bool,
+        stop: &AtomicBool,
+        preview: &mut Option<&mut DefinitionPreview>,
+        depth: usize,
+    ) -> Vec<Location> {
+        if depth >= 6 || stop.load(Ordering::Relaxed) {
+            return vec![];
+        }
+        let view = script_view(text, &source.path);
+        let Some((class_start, super_name)) = find_class_info(&view, class_name, stop) else {
+            return vec![];
+        };
+        if include_self
+            && let Some(hit) = find_member_in_class(&view, source, class_start, member, stop)
+        {
+            DefinitionPreview::capture(preview, text, hit.line);
+            return vec![hit];
+        }
+        let Some(super_name) = super_name else {
+            return vec![];
+        };
+        let local = self.resolve_class_member(
+            source,
+            text,
+            &super_name,
+            member,
+            true,
+            stop,
+            preview,
+            depth + 1,
+        );
+        if !local.is_empty() {
+            return local;
+        }
+        if let Some(binding) = find_file_binding(&view, &source.path, &super_name, stop)
+            && let Some(dest) = self.resolve_path(source, &binding.path)
+            && let Ok(data) = self.read(&dest)
+        {
+            let target_name = if binding.default {
+                find_default_class_name(&script_view(&data, &dest.path)).unwrap_or(binding.name)
+            } else {
+                binding.name
+            };
+            let found = self.resolve_class_member(
+                &dest,
+                &data,
+                &target_name,
+                member,
+                true,
+                stop,
+                preview,
+                depth + 1,
+            );
+            if !found.is_empty() {
+                return found;
+            }
+            if let Some(hit) = find_js_or_regex_definitions(&data, &dest, member, stop).into_iter().next() {
+                DefinitionPreview::capture(preview, &data, hit.line);
+                return vec![hit];
+            }
+        }
+        vec![]
+    }
+
+    /// Resolution uses TypeScript-style module resolution plus structural JS/TS/SFC
+    /// parsing. Prefer explicit imports, `this`/`super` inheritance, member targets,
+    /// then local declarations/params before falling back to project-wide lookup.
     pub fn definitions(
         &self,
         link: &Link,
@@ -527,10 +730,90 @@ impl Catalog {
         let Ok(current) = self.read(&link.source) else {
             return vec![];
         };
-        let Some(re) = declarations(name) else {
+        if declarations(name).is_none() {
             return vec![];
-        };
-        if let Some(binding) = binding_for(&current, name, link, stop) {
+        }
+        let current_view = script_view(&current, &link.source.path);
+
+        // 1. Check `this.<member>` / `super.<member>` / `<obj>.<member>`.
+        if is_js_like(&link.source.path)
+            && let Some(receiver) = member_receiver(&current, link)
+        {
+            if receiver == "this" || receiver == "super" {
+                if let Some(cls) = enclosing_class(&current_view, link.line, stop) {
+                    let hits = self.resolve_class_member(
+                        &link.source,
+                        &current,
+                        &cls,
+                        name,
+                        receiver == "this",
+                        stop,
+                        &mut preview,
+                        0,
+                    );
+                    if !hits.is_empty() {
+                        return hits;
+                    }
+                }
+                if receiver == "this"
+                    && let Some(hit) =
+                        find_member_or_prop(&current_view, &link.source, name, stop)
+                {
+                    DefinitionPreview::capture(&mut preview, &current, hit.line);
+                    return vec![hit];
+                }
+            } else if let Some(binding) =
+                find_file_binding(&current_view, &link.source.path, &receiver, stop)
+                && let Some(target) = self.resolve_path(&link.source, &binding.path)
+                && let Ok(text) = self.read(&target)
+            {
+                // If the imported binding is an instance (`export const x = new Cls()`),
+                // follow `Cls` first to jump straight to the method definition.
+                let target_view = script_view(&text, &target.path);
+                if let Some(cls) = find_new_instance_class(&target_view, &binding.name) {
+                    let hits = self.resolve_class_member(
+                        &target,
+                        &text,
+                        &cls,
+                        name,
+                        true,
+                        stop,
+                        &mut preview,
+                        0,
+                    );
+                    if !hits.is_empty() {
+                        return hits;
+                    }
+                    if let Some(cls_bind) = find_file_binding(&target_view, &target.path, &cls, stop)
+                        && let Some(cls_src) = self.resolve_path(&target, &cls_bind.path)
+                        && let Ok(cls_text) = self.read(&cls_src)
+                    {
+                        let hits = self.resolve_class_member(
+                            &cls_src,
+                            &cls_text,
+                            &cls_bind.name,
+                            name,
+                            true,
+                            stop,
+                            &mut preview,
+                            0,
+                        );
+                        if !hits.is_empty() {
+                            return hits;
+                        }
+                    }
+                }
+                if let Some(hits) =
+                    self.resolve_in_module(&target, &text, name, false, stop, &mut preview)
+                    && !hits.is_empty()
+                {
+                    return hits;
+                }
+            }
+        }
+
+        // 2. Explicit import/export/require binding for the clicked identifier.
+        if let Some(binding) = binding_for(&current_view, name, link, stop) {
             if stop.load(Ordering::Relaxed) {
                 return vec![];
             }
@@ -540,42 +823,42 @@ impl Catalog {
             let Ok(text) = self.read(&target) else {
                 return vec![];
             };
-            if binding.name == "*" {
+            if let Some(hits) = self.resolve_in_module(
+                &target,
+                &text,
+                &binding.name,
+                binding.default,
+                stop,
+                &mut preview,
+            ) {
+                return hits;
+            }
+            // Target file exists and wasn't cyclic: land on line 1 rather than
+            // returning empty on dynamic/CJS exports.
+            if !is_js_like(&target.path) || binding.default {
                 DefinitionPreview::capture(&mut preview, &text, 1);
                 return vec![target.at(1, 0)];
             }
-            if let Some(loc) = self.follow_export(&target, &text, &binding.name, stop, &mut preview)
-            {
-                return loc;
-            }
-            if let Some(actual) = declarations(&binding.name) {
-                let matches = find_definitions(&text, &target, &binding.name, &actual, stop);
-                if let Some(hit) = matches.first() {
-                    DefinitionPreview::capture(&mut preview, &text, hit.line);
-                    return matches;
-                }
-            }
-            if binding.default {
-                let line = text
-                    .lines()
-                    .position(|l| l.trim_start().starts_with("export default"))
-                    .unwrap_or_default()
-                    + 1;
-                DefinitionPreview::capture(&mut preview, &text, line);
-                return vec![target.at(line, 0)];
-            }
-            // An explicit binding must never land on a global namesake.
-            return vec![];
+            return vec![target.at(1, 0)];
         }
-        let mut local = find_definitions(&current, &link.source, name, &re, stop);
+
+        // 3. Local declaration in the same file (prefer closest line).
+        let mut local = find_js_or_regex_definitions(&current, &link.source, name, stop);
         local.sort_by_key(|loc| loc.line.abs_diff(link.line));
         if let Some(hit) = local.first() {
             DefinitionPreview::capture(&mut preview, &current, hit.line);
             return local;
         }
-        // Imports and local symbols are always resolved first. Background
-        // speculation has a small budget. A deliberate click still searches
-        // the entire source index, up to the normal choice limit.
+
+        // 4. Function/method parameter in enclosing signature.
+        if is_js_like(&link.source.path)
+            && let Some(param) = find_enclosing_param(&current_view, &link.source, link.line, name, stop)
+        {
+            DefinitionPreview::capture(&mut preview, &current, param.line);
+            return vec![param];
+        }
+
+        // 5. Project-wide fallback (with existing bounded budget for hover).
         let began = std::time::Instant::now();
         let (mut files, mut bytes) = (0, 0);
         let mut out = vec![];
@@ -602,7 +885,7 @@ impl Catalog {
                 if !text.contains(name) {
                     continue;
                 }
-                for def in find_definitions(&text, &s, name, &re, stop) {
+                for def in find_js_or_regex_definitions(&text, &s, name, stop) {
                     if seen.insert((def.source.clone(), def.line)) {
                         DefinitionPreview::capture(&mut preview, &text, def.line);
                         out.push(def);
@@ -617,8 +900,60 @@ impl Catalog {
     }
 }
 
+fn is_js_like(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    lower.ends_with(".d.ts")
+        || lower.ends_with(".d.mts")
+        || lower.ends_with(".d.cts")
+        || lower.rsplit('.').next().is_some_and(|ext| {
+            matches!(
+                ext,
+                "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "san"
+                    | "svelte"
+            )
+        })
+}
+
+/// For `.vue` / `.san` / `.svelte`, keep only `<script>` blocks while preserving
+/// exact byte offsets and newlines so line/column coordinates match the original file.
+fn script_view<'a>(text: &'a str, path: &str) -> Cow<'a, str> {
+    let lower = path.to_lowercase();
+    if !(lower.ends_with(".vue") || lower.ends_with(".san") || lower.ends_with(".svelte")) {
+        return Cow::Borrowed(text);
+    }
+    static SCRIPT_OPEN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)<script\b[^>]*>").unwrap());
+    static SCRIPT_CLOSE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?is)</script\s*>").unwrap());
+    let mut out = vec![b' '; text.len()];
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            out[i] = b'\n';
+        }
+    }
+    let mut cursor = 0;
+    let mut found_any = false;
+    while let Some(open) = SCRIPT_OPEN.find_at(text, cursor) {
+        let content_start = open.end();
+        let Some(close) = SCRIPT_CLOSE.find_at(text, content_start) else {
+            break;
+        };
+        out[content_start..close.start()].copy_from_slice(&text.as_bytes()[content_start..close.start()]);
+        cursor = close.end();
+        found_any = true;
+    }
+    if !found_any {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(String::from_utf8(out).unwrap_or_else(|_| text.to_owned()))
+}
+
 fn is_code(path: &str) -> bool {
-    path.rsplit('.').next().is_some_and(|ext| {
+    let lower = path.to_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return true;
+    }
+    lower.rsplit('.').next().is_some_and(|ext| {
         matches!(
             ext,
             "rs" | "go"
@@ -655,7 +990,9 @@ fn is_code(path: &str) -> bool {
     })
 }
 
+#[cfg(test)]
 fn join(parent: &str, path: &str) -> Option<String> {
+    use crate::model::relative;
     let mut parts: Vec<_> = parent.split('/').filter(|p| !p.is_empty()).collect();
     for segment in path.split('/') {
         match segment {
@@ -744,6 +1081,374 @@ fn mask_literals(text: &str, path: &str, stop: &AtomicBool) -> String {
     String::from_utf8(out).expect("only whole string and comment ranges are masked")
 }
 
+#[derive(Default)]
+struct Reexports {
+    named: Vec<(String, String, String)>, // (remote, local, specifier)
+    stars: Vec<String>,
+    default_ident: Option<(String, usize)>,
+    default_line: Option<usize>,
+}
+
+fn line_number_at(text: &str, byte: usize) -> usize {
+    text.as_bytes()[..byte.min(text.len())]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+fn line_start_of(text: &str, line: usize) -> Option<usize> {
+    match line {
+        0 => None,
+        1 => Some(0),
+        n => text.match_indices('\n').nth(n - 2).map(|(i, _)| i + 1),
+    }
+}
+
+fn parse_reexports(text: &str, path: &str, stop: &AtomicBool) -> Reexports {
+    static EXPORT_NAMED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?s)\bexport\s+(?:type\s+)?\{(?P<names>[^}]*)\}\s*from\s*["'](?P<path>[^'"\r\n]+)["']"#).unwrap()
+    });
+    static EXPORT_STAR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)\bexport\s+(?:type\s+)?\*(?:\s+as\s+(?P<ns>[\w$]+))?\s+from\s*["'](?P<path>[^'"\r\n]+)["']"#).unwrap()
+    });
+    static EXPORT_DEFAULT_IDENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)\bexport\s+default\s+(?P<id>[A-Za-z_$][\w$]*)\s*[;\r\n$]"#).unwrap()
+    });
+    static EXPORT_EQUALS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?m)\bexport\s*=\s*(?P<id>[A-Za-z_$][\w$]*)"#).unwrap()
+    });
+    static EXPORT_DEFAULT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?m)\bexport\s+default\b"#).unwrap());
+    let mut out = Reexports::default();
+    let clean = mask_literals(text, path, stop);
+    if clean.is_empty() && !text.is_empty() {
+        return out;
+    }
+    let clean_bytes = clean.as_bytes();
+    for caps in EXPORT_NAMED.captures_iter(text) {
+        let pos = caps.get(0).unwrap().start();
+        if clean_bytes.get(pos) == Some(&b' ') {
+            continue;
+        }
+        let spec = caps["path"].to_string();
+        let names_cap = caps.name("names").unwrap();
+        let cleaned_names = &clean[names_cap.start()..names_cap.end()];
+        for part in cleaned_names.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let trimmed = trimmed.strip_prefix("type ").unwrap_or(trimmed).trim();
+            let (remote, local) = trimmed.split_once(" as ").unwrap_or((trimmed, trimmed));
+            let (remote, local) = (remote.trim(), local.trim());
+            if !remote.is_empty() && !local.is_empty() {
+                out.named
+                    .push((remote.to_owned(), local.to_owned(), spec.clone()));
+            }
+        }
+    }
+    for caps in EXPORT_STAR.captures_iter(text) {
+        let pos = caps.get(0).unwrap().start();
+        if clean_bytes.get(pos) == Some(&b' ') {
+            continue;
+        }
+        let spec = caps["path"].to_string();
+        if let Some(ns) = caps.name("ns") {
+            out.named.push(("*".to_owned(), ns.as_str().to_owned(), spec));
+        } else {
+            out.stars.push(spec);
+        }
+    }
+    for caps in EXPORT_DEFAULT.captures_iter(&clean) {
+        out.default_line = Some(line_number_at(&clean, caps.get(0).unwrap().start()));
+        break;
+    }
+    for caps in EXPORT_DEFAULT_IDENT
+        .captures_iter(&clean)
+        .chain(EXPORT_EQUALS.captures_iter(&clean))
+    {
+        let id = &caps["id"];
+        if !matches!(
+            id,
+            "class" | "function" | "async" | "abstract" | "interface" | "type" | "enum" | "const"
+                | "let" | "var" | "new" | "true" | "false" | "null" | "undefined" | "void"
+        ) {
+            out.default_ident = Some((id.to_owned(), line_number_at(&clean, caps.get(0).unwrap().start())));
+            break;
+        }
+    }
+    out
+}
+
+fn find_js_or_regex_definitions(
+    text: &str,
+    source: &Source,
+    name: &str,
+    stop: &AtomicBool,
+) -> Vec<Location> {
+    let Some(re) = declarations(name) else {
+        return vec![];
+    };
+    let view = script_view(text, &source.path);
+    let mut hits = find_definitions(&view, source, name, &re, stop);
+    if !is_js_like(&source.path) {
+        return hits;
+    }
+    let clean = mask_literals(&view, &source.path, stop);
+    if clean.is_empty() && !view.is_empty() {
+        return hits;
+    }
+    // Also detect destructured `const { a, b: c } = ...` / `const [a, b] = ...`,
+    // multi-line class/object methods, and typed class fields.
+    if hits.is_empty() {
+        hits.extend(find_destructured_definitions(&clean, source, name));
+    }
+    if hits.is_empty() {
+        hits.extend(find_multiline_methods(&clean, source, name));
+    }
+    hits.sort_by_key(|l| (l.line, l.column));
+    hits.dedup_by_key(|l| l.line);
+    hits
+}
+
+fn find_destructured_definitions(clean: &str, source: &Source, name: &str) -> Vec<Location> {
+    static DESTRUCTURE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\b(?:const|let|var)\s+(?P<pat>\{[^;={}]*\}|\[[^;=]*\])\s*(?::[^=]+)?=").unwrap()
+    });
+    let mut out = Vec::new();
+    for caps in DESTRUCTURE.captures_iter(clean) {
+        let pat = caps.name("pat").unwrap();
+        let inner = pat.as_str();
+        let inner = &inner[1..inner.len() - 1];
+        let mut cursor = pat.start() + 1;
+        for part in inner.split(',') {
+            let trimmed = part.trim();
+            if let Some(lhs) = trimmed.split('=').next() {
+                let lhs = lhs.trim().strip_prefix("...").unwrap_or(lhs.trim());
+                let binding = lhs.split_once(':').map_or(lhs, |(_, alias)| alias).trim();
+                if binding == name {
+                    if let Some(rel) = part.rfind(name) {
+                        let abs = cursor + rel;
+                        let ls = clean[..abs].rfind('\n').map_or(0, |i| i + 1);
+                        out.push(source.clone().at(line_number_at(clean, abs), abs - ls));
+                    }
+                }
+            }
+            cursor += part.len() + 1;
+        }
+    }
+    out
+}
+
+fn find_multiline_methods(clean: &str, source: &Source, name: &str) -> Vec<Location> {
+    let escaped = regex::escape(name);
+    let Ok(re) = Regex::new(&format!(
+        r"(?m)^[ \t]*(?:(?:public|protected|private|static|async|override|final|readonly|abstract|get|set)\s+)*(?P<m>{escaped})\s*(?:<[^;{{}}]+>)?\s*\("
+    )) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for caps in re.captures_iter(clean) {
+        let m = caps.name("m").unwrap();
+        let open_paren = caps.get(0).unwrap().end() - 1;
+        let bytes = clean.as_bytes();
+        let mut depth = 0usize;
+        let mut i = open_paren;
+        while i < bytes.len() && i < open_paren + 2048 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            continue;
+        }
+        // Skip whitespace and optional return type annotation `: ...`, then expect `{`.
+        let tail = &clean[i..clean.len().min(i + 256)];
+        let trimmed = tail.trim_start();
+        let is_method = if trimmed.starts_with('{') {
+            true
+        } else if trimmed.starts_with(':') {
+            trimmed
+                .find(['{', ';', '\n'])
+                .is_some_and(|idx| trimmed.as_bytes()[idx] == b'{')
+        } else {
+            false
+        };
+        if is_method {
+            let ls = clean[..m.start()].rfind('\n').map_or(0, |k| k + 1);
+            out.push(source.clone().at(line_number_at(clean, m.start()), m.start() - ls));
+        }
+    }
+    out
+}
+
+fn find_member_or_prop(clean_or_view: &str, source: &Source, name: &str, stop: &AtomicBool) -> Option<Location> {
+    let clean = mask_literals(clean_or_view, &source.path, stop);
+    if let Some(hit) = find_multiline_methods(&clean, source, name).into_iter().next() {
+        return Some(hit);
+    }
+    let escaped = regex::escape(name);
+    let prop_re = Regex::new(&format!(
+        r"(?m)^[ \t]*(?:(?:public|protected|private|static|readonly|override|declare)\s+)*(?P<p>{escaped})\s*(?:\?|\!)?\s*(?::|=)"
+    ))
+    .ok()?;
+    let m = prop_re.captures(&clean)?.name("p")?;
+    let ls = clean[..m.start()].rfind('\n').map_or(0, |k| k + 1);
+    Some(source.clone().at(line_number_at(&clean, m.start()), m.start() - ls))
+}
+
+fn find_class_info(view: &str, class_name: &str, stop: &AtomicBool) -> Option<(usize, Option<String>)> {
+    let clean = mask_literals(view, "file.ts", stop);
+    let escaped = regex::escape(class_name);
+    let re = Regex::new(&format!(
+        r"\bclass\s+{escaped}\b(?:\s*<[^>]+>)?(?:\s+extends\s+(?P<sup_name>[A-Za-z_$][\w$]*))?"
+    ))
+    .ok()?;
+    let caps = re.captures(&clean)?;
+    let start = caps.get(0)?.start();
+    let brace = clean[start..].find('{').map(|rel| start + rel)?;
+    Some((brace, caps.name("sup_name").map(|m| m.as_str().to_owned())))
+}
+
+fn find_default_class_name(view: &str) -> Option<String> {
+    static DEF_CLS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bexport\s+default\s+(?:abstract\s+)?class\s+(?P<n>[A-Za-z_$][\w$]*)").unwrap());
+    DEF_CLS.captures(view).map(|c| c["n"].to_owned())
+}
+
+fn enclosing_class(view: &str, line: usize, stop: &AtomicBool) -> Option<String> {
+    static CLS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\bclass\s+(?P<n>[A-Za-z_$][\w$]*)").unwrap());
+    let clean = mask_literals(view, "file.ts", stop);
+    let at = line_start_of(&clean, line)?;
+    let mut best = None;
+    for caps in CLS.captures_iter(&clean) {
+        let pos = caps.get(0)?.start();
+        if pos > at {
+            break;
+        }
+        best = Some(caps["n"].to_owned());
+    }
+    best
+}
+
+fn find_member_in_class(
+    view: &str,
+    source: &Source,
+    class_brace: usize,
+    member: &str,
+    stop: &AtomicBool,
+) -> Option<Location> {
+    let clean = mask_literals(view, &source.path, stop);
+    let bytes = clean.as_bytes();
+    let mut depth = 0usize;
+    let mut end = bytes.len();
+    for (i, &b) in bytes.iter().enumerate().skip(class_brace) {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = i + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let slice = &clean[class_brace..end];
+    let base_line = line_number_at(&clean, class_brace) - 1;
+    let escaped = regex::escape(member);
+    let re = Regex::new(&format!(
+        r"(?m)^[ \t]*(?:(?:public|protected|private|static|async|override|readonly|declare|get|set)\s+)*(?P<m>{escaped})\s*(?:<[^;{{}}]+>)?\s*(?:\(|\?|\!|:|=)"
+    ))
+    .ok()?;
+    for caps in re.captures_iter(slice) {
+        let m = caps.name("m")?;
+        let line_off = line_number_at(slice, m.start());
+        let ls = slice[..m.start()].rfind('\n').map_or(0, |k| k + 1);
+        return Some(source.clone().at(base_line + line_off, m.start() - ls));
+    }
+    None
+}
+
+fn find_new_instance_class(view: &str, ident: &str) -> Option<String> {
+    let escaped = regex::escape(ident);
+    let new_re = Regex::new(&format!(
+        r"\b(?:const|let|var)\s+{escaped}\s*(?::[^=]+)?=\s*new\s+(?P<cls>[A-Za-z_$][\w$]*)"
+    ))
+    .ok()?;
+    if let Some(c) = new_re.captures(view) {
+        return Some(c["cls"].to_owned());
+    }
+    let typed_re = Regex::new(&format!(
+        r"\b(?:declare\s+)?(?:const|let|var)\s+{escaped}\s*:\s*(?P<cls>[A-Za-z_$][\w$]*)"
+    ))
+    .ok()?;
+    typed_re
+        .captures(view)
+        .map(|c| c["cls"].to_owned())
+        .filter(|cls| {
+            !matches!(
+                cls.as_str(),
+                "string" | "number" | "boolean" | "any" | "unknown" | "object" | "void" | "never"
+            )
+        })
+}
+
+fn find_enclosing_param(
+    view: &str,
+    source: &Source,
+    line: usize,
+    name: &str,
+    stop: &AtomicBool,
+) -> Option<Location> {
+    static FN_SIG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?s)(?:function\b[^{};()]*|\b[A-Za-z_$][\w$]*\s*)\((?P<params>[^()]{1,512})\)\s*(?::[^{;=]{0,120})?(?:\{|=>)").unwrap());
+    let clean = mask_literals(view, &source.path, stop);
+    let at = line_start_of(&clean, line)?;
+    let mut best: Option<Location> = None;
+    let escaped = regex::escape(name);
+    let param_re = Regex::new(&format!(r"(?:^|[,{{\s])(?P<p>{escaped})\s*(?:\?|:|,|=|$)")).ok()?;
+    for caps in FN_SIG.captures_iter(&clean) {
+        let start = caps.get(0)?.start();
+        if start > at + 160 {
+            break;
+        }
+        let params = caps.name("params")?;
+        if let Some(m) = param_re.captures(params.as_str()).and_then(|c| c.name("p")) {
+            let abs = params.start() + m.start();
+            let ls = clean[..abs].rfind('\n').map_or(0, |k| k + 1);
+            best = Some(source.clone().at(line_number_at(&clean, abs), abs - ls));
+        }
+    }
+    best
+}
+
+fn member_receiver(text: &str, link: &Link) -> Option<String> {
+    let start = line_start_of(text, link.line)?;
+    let before = text.get(start..start + link.token.range.start)?.trim_end();
+    let stem = before.strip_suffix('.')?.trim_end();
+    let recv_start = stem
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| word_char(*ch))
+        .last()
+        .map_or(stem.len(), |(i, _)| i);
+    let recv = &stem[recv_start..];
+    (!recv.is_empty()).then(|| recv.to_owned())
+}
+
 fn declarations(name: &str) -> Option<Regex> {
     if matches!(
         name,
@@ -762,8 +1467,10 @@ fn declarations(name: &str) -> Option<Regex> {
     }
     let name = regex::escape(name);
     Regex::new(&format!(r"(?x)
-        \b(?:function\s*\*?|class|interface|type|enum|trait|struct|union|namespace|const|let|var|fn|def|func|mod|static|val|record|protocol|actor|object)\s+(?:mut\s+)?(?P<n>{name})(?:[^\w$]|$)
-        | ^\s*(?:(?:pub|protected|public|private|static|async|override|final|get|set)\s+)*(?P<m>{name})\s*(?:<[^;{{}}]+>)?\s*\([^;{{}}]*\)\s*(?::[^;{{}}]+)?\s*\{{
+        \b(?:function\s*\*?|abstract\s+class|class|interface|type|enum|trait|struct|union|namespace|module|const|let|var|fn|def|func|mod|static|val|record|protocol|actor|object)\s+(?:mut\s+)?(?P<n>{name})(?:[^\w$]|$)
+        | ^\s*(?:(?:pub|protected|public|private|static|async|override|final|readonly|get|set)\s+)*(?P<m>{name})\s*(?:<[^;{{}}]+>)?\s*\([^;{{}}]*\)\s*(?::[^;{{}}]+)?\s*\{{
+        | ^\s*(?:(?:public|protected|private|static|readonly|override|declare)\s+)+(?P<f>{name})\s*(?:\?|\!)?\s*(?::|=)
+        | ^\s*(?P<t>{name})\s*\?\s*:
         | ^\s*(?P<p>{name})\s*:\s*(?:function\b|(?:async\s+)?\([^\)]*\)\s*=>)
     ")).ok()
 }
@@ -786,10 +1493,13 @@ fn find_definitions(
         if !line.contains(name) {
             continue;
         }
-        if let Some(m) = re
-            .captures(line)
-            .and_then(|c| c.name("n").or_else(|| c.name("m")).or_else(|| c.name("p")))
-        {
+        if let Some(m) = re.captures(line).and_then(|c| {
+            c.name("n")
+                .or_else(|| c.name("m"))
+                .or_else(|| c.name("f"))
+                .or_else(|| c.name("t"))
+                .or_else(|| c.name("p"))
+        }) {
             found.push(source.clone().at(i + 1, m.start()));
         } else if python
             && found.is_empty()
@@ -811,24 +1521,32 @@ struct Binding {
     name: String,
     default: bool,
 }
+fn find_file_binding(text: &str, file_path: &str, name: &str, stop: &AtomicBool) -> Option<Binding> {
+    binding_match(text, file_path, name, None, stop)
+}
 fn binding_for(text: &str, name: &str, link: &Link, stop: &AtomicBool) -> Option<Binding> {
+    let start = line_start_of(text, link.line)?;
+    let at = start + link.token.range.start;
+    let prefix = text.get(start..at).unwrap_or_default();
+    binding_match(text, &link.source.path, name, Some((at, prefix)), stop)
+}
+fn binding_match(
+    text: &str,
+    file_path: &str,
+    name: &str,
+    cursor: Option<(usize, &str)>,
+    stop: &AtomicBool,
+) -> Option<Binding> {
     static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r#"(?m)\b(?:import|export)\s+(?:type\s+)?(?P<names>[\w$\s{},*]+?)\s+from\s*["'](?P<path>[^'"\r\n]+)["']"#).unwrap()
+        r#"(?s)\b(?:import|export)\s+(?:type\s+)?(?P<names>(?:[\w$\s{},*]|/\*[^*]*\*/)+?)\s+from\s*["'](?P<path>[^'"\r\n]+)["']"#).unwrap()
     });
     static REQUIRE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-        r#"(?m)\b(?:const|let|var)\s+(?P<names>[\w$\s{},:]+)=\s*require\s*\(\s*["'](?P<path>[^'"\r\n]+)["']"#).unwrap()
+        r#"(?s)\b(?:const|let|var)\s+(?P<names>[\w$\s{},:]+)=\s*require\s*\(\s*["'](?P<path>[^'"\r\n]+)["']"#).unwrap()
     });
     // The spelling before "as" is local to its import clause, even when
     // another clause introduces a local with that spelling.
-    let start = match link.line {
-        0 => return None,
-        1 => 0,
-        n => text.match_indices('\n').nth(n - 2)?.0 + 1,
-    };
-    let at = start + link.token.range.start;
-    let prefix = text.get(start..at)?;
     let mut fallback = None;
     let mut mask = None;
     for found in IMPORT
@@ -839,32 +1557,39 @@ fn binding_for(text: &str, name: &str, link: &Link, stop: &AtomicBool) -> Option
             return None;
         }
         let pos = found.get(0).unwrap().start();
-        let clean = mask.get_or_insert_with(|| mask_literals(text, &link.source.path, stop));
+        let clean = mask.get_or_insert_with(|| mask_literals(text, file_path, stop));
         if *clean.as_bytes().get(pos)? == b' ' {
             continue;
         }
         let path = &found["path"];
         let capture = found.name("names")?;
-        let names = capture.as_str();
+        let names = &clean[capture.start()..capture.end()];
         let mut base = capture.start();
         let exporting = found[0].starts_with("export");
         for part in names.split(',') {
-            let inside = (base..base + part.len()).contains(&at);
+            let inside = cursor.is_some_and(|(at, _)| (base..base + part.len()).contains(&at));
             base += part.len() + 1;
-            let clean = part.trim().trim_matches(['{', '}']).trim();
-            let clean = clean.strip_prefix("type ").unwrap_or(clean);
-            let (remote, local) = clean
+            let trimmed = part.trim().trim_matches(['{', '}']).trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let trimmed = trimmed.strip_prefix("type ").unwrap_or(trimmed).trim();
+            let (remote, local) = trimmed
                 .split_once(" as ")
-                .or_else(|| clean.split_once(':'))
-                .unwrap_or((clean, clean));
+                .or_else(|| trimmed.split_once(':'))
+                .unwrap_or((trimmed, trimmed));
             let local = local.trim();
-            if local == name || (inside && remote.trim() == name) {
+            let remote = remote.trim();
+            if local == name || (inside && remote == name) {
+                let is_default = (!part.contains('{')
+                    && !names.trim_start().starts_with('{')
+                    && names.split(',').next() == Some(part)
+                    && remote != "*")
+                    || remote == "default";
                 let binding = Binding {
                     path: path.into(),
-                    name: remote.trim().into(),
-                    default: !part.contains('{')
-                        && !names.trim_start().starts_with('{')
-                        && names.split(',').next() == Some(part),
+                    name: remote.into(),
+                    default: is_default,
                 };
                 if inside {
                     return Some(binding);
@@ -875,10 +1600,12 @@ fn binding_for(text: &str, name: &str, link: &Link, stop: &AtomicBool) -> Option
             }
             if !exporting
                 && !local.is_empty()
-                && prefix
-                    .trim_end()
-                    .strip_suffix(&format!("{local}."))
-                    .is_some_and(|prefix| !prefix.chars().next_back().is_some_and(word_char))
+                && cursor.is_some_and(|(_, prefix)| {
+                    prefix
+                        .trim_end()
+                        .strip_suffix(&format!("{local}."))
+                        .is_some_and(|prefix| !prefix.chars().next_back().is_some_and(word_char))
+                })
             {
                 return Some(Binding {
                     path: path.into(),
@@ -1001,6 +1728,132 @@ mod tests {
         assert_eq!(find(3, "梦")[0].line, 3);
         assert!(join("src", "../../outside").is_none());
     }
+    #[test]
+    fn traces_ts_monorepo_barrels_super_methods_instances_sfc_and_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let files = [
+            (
+                "packages/shared-util/package.json",
+                r#"{ "name": "@acme/shared-util", "exports": { ".": "./src/index.ts" } }"#,
+            ),
+            (
+                "packages/shared-util/src/index.ts",
+                "export * from './sample';\n",
+            ),
+            (
+                "packages/shared-util/src/sample.ts",
+                "export const getAllSample = () => [];\n",
+            ),
+            (
+                "packages/app/tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["src/*"] } } }"#,
+            ),
+            (
+                "packages/app/src/service/layout.ts",
+                "class ResponsiveLayoutController {\n  setCompactPage(v: boolean) {\n    return v;\n  }\n}\nexport const responsiveLayoutController = new ResponsiveLayoutController();\n",
+            ),
+            (
+                "packages/app/src/component/base-shell.ts",
+                "export default class BaseShell {\n  attached() {\n    return true;\n  }\n}\n",
+            ),
+            (
+                "packages/app/src/component/index.module.less",
+                ".compactPage { color: red; }\n",
+            ),
+            (
+                "packages/app/src/component/page.ts",
+                concat!(
+                    "import { /* keep */ getAllSample } from '@acme/shared-util';\n",
+                    "import { responsiveLayoutController } from '@/service/layout';\n",
+                    "import BaseShell from './base-shell';\n",
+                    "import $style from './index.module.less';\n",
+                    "export default class SearchPage extends BaseShell {\n",
+                    "  attached() {\n",
+                    "    super.attached();\n",
+                    "    responsiveLayoutController.setCompactPage(true);\n",
+                    "    const { alpha: renamed } = getAllSample();\n",
+                    "    console.log($style, renamed);\n",
+                    "  }\n",
+                    "  search(query: string) {\n",
+                    "    return query.trim();\n",
+                    "  }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "packages/app/src/component/view.san",
+                "<template><div>hi</div></template>\n<script lang=\"ts\">\nimport { getAllSample } from '@acme/shared-util';\nexport default { run() { return getAllSample(); } };\n</script>\n",
+            ),
+        ];
+        for (rel, body) in files {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        }
+        let mut catalog = Catalog::default();
+        catalog.set_workspace(Some(Arc::new(
+            Workspace::scan(root, &AtomicBool::new(false)).unwrap(),
+        )));
+        let page = "packages/app/src/component/page.ts";
+        let find = |path: &str, line: usize, word: &str| {
+            resolve(&catalog, Origin::Workspace, path, line, word)
+        };
+        assert_eq!(
+            find(page, 1, "getAllSample")[0].source.path,
+            "packages/shared-util/src/sample.ts"
+        );
+        assert_eq!(
+            find(page, 4, "$style")[0].source.path,
+            "packages/app/src/component/index.module.less"
+        );
+        let sup = find(page, 7, "attached");
+        assert_eq!(sup[0].source.path, "packages/app/src/component/base-shell.ts");
+        assert_eq!(sup[0].line, 2);
+        let inst = find(page, 8, "setCompactPage");
+        assert_eq!(inst[0].source.path, "packages/app/src/service/layout.ts");
+        assert_eq!(inst[0].line, 2);
+        let param = find(page, 13, "query");
+        assert_eq!(param[0].source.path, page);
+        assert_eq!(param[0].line, 12);
+        let san = find("packages/app/src/component/view.san", 4, "getAllSample");
+        assert_eq!(san[0].source.path, "packages/shared-util/src/sample.ts");
+    }
+
+    #[test]
+    fn default_import_and_extends_resolve_to_same_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(
+            root.join("base-shell.ts"),
+            "export default class BaseShell {\n  attached() {}\n}\n",
+        )
+        .unwrap();
+        let page = "import BaseShell from './base-shell';\nexport default class SearchPage extends BaseShell {\n}\n";
+        fs::write(root.join("index.ts"), page).unwrap();
+        let index = Workspace::scan(root, &AtomicBool::new(false)).unwrap();
+        let catalog = Catalog {
+            workspace: Some(Arc::new(index)),
+            ..Default::default()
+        };
+        let src = Source {
+            origin: Origin::Workspace,
+            version: Origin::Workspace,
+            path: "index.ts".into(),
+        };
+        for (line_no, text) in [(1, "import BaseShell from './base-shell';"), (2, "export default class SearchPage extends BaseShell {")] {
+            let link = Link {
+                source: src.clone(),
+                line: line_no,
+                token: token_at(text, text.find("BaseShell").unwrap()).unwrap(),
+            };
+            let defs = catalog.definitions(&link, &AtomicBool::new(false), None);
+            assert_eq!(defs.len(), 1, "line {line_no}");
+            assert_eq!(defs[0].source.path, "base-shell.ts");
+            assert_eq!(defs[0].line, 1);
+        }
+    }
+
     #[test]
     fn out_of_bounds_fragment_resolves_to_same_final_line_on_click_and_hover() {
         let (dir, c) = setup();

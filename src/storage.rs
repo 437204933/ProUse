@@ -133,9 +133,31 @@ pub struct Store {
 pub struct Book {
     pub snapshot: Snapshot,
     pub session: Session,
+    pub ephemeral: bool,
 }
 impl Book {
+    pub fn workspace_only(root: &Path) -> Result<Self> {
+        let root = crate::workspace::project(root)?;
+        let title = root
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "工作区".into());
+        let snapshot = Snapshot::workspace_only(root.clone(), title);
+        let mut session = Session::initial(&snapshot);
+        session.mode = crate::session::Mode::Flat;
+        session.features_only = false;
+        session.workspace = Some(root);
+        Ok(Self {
+            snapshot,
+            session,
+            ephemeral: true,
+        })
+    }
     pub fn save(&self) -> Result<()> {
+        if self.ephemeral {
+            return Ok(());
+        }
         atomic(
             &self.snapshot.folder.join("session.json"),
             &serde_json::to_vec(&self.session)?,
@@ -144,6 +166,7 @@ impl Book {
     /// Confirmation is transactional. The view keeps its editable draft and
     /// previous confirmed version if a write cannot be committed.
     pub fn commit(&mut self) -> Result<()> {
+        ensure!(!self.ephemeral, "工作区浏览模式无须确认草案");
         let mut next = self.session.clone();
         next.confirm(&self.snapshot)?;
         atomic(
@@ -154,6 +177,7 @@ impl Book {
         Ok(())
     }
     pub fn handoff(&self) -> Result<PathBuf> {
+        ensure!(!self.ephemeral, "工作区浏览模式没有草案可交接");
         let path = self.snapshot.folder.join("draft.json");
         let mut m = self.snapshot.manifest.clone();
         m.plan = self.session.draft.clone();
@@ -357,6 +381,24 @@ impl Store {
             "最近阅读索引无效"
         );
         Ok(recent)
+    }
+    pub fn is_onboarded(&self) -> bool {
+        if self.upgrade_source().ok().flatten().is_some() {
+            return true;
+        }
+        present(&self.root.join("onboarded")).unwrap_or(true)
+    }
+    pub fn mark_onboarded(&self) -> Result<()> {
+        // Never create an empty ProUse directory before legacy migration runs.
+        if self.upgrade_source()?.is_some() {
+            return Ok(());
+        }
+        private_dir(&self.root)?;
+        let path = self.root.join("onboarded");
+        if !present(&path)? {
+            atomic(&path, b"1")?;
+        }
+        Ok(())
     }
     pub fn path(&self, id: &str) -> Result<PathBuf> {
         ensure!(snapshot_key(id), "无效的快照 ID");
@@ -612,6 +654,7 @@ impl Store {
         Ok(Book {
             snapshot: snap,
             session,
+            ephemeral: false,
         })
     }
 }
@@ -847,6 +890,30 @@ mod upgrade {
         assert!(new.forget(key, true).is_err());
         assert!(new.path(key)?.is_file());
         assert_eq!(new.recent()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn onboarding_marker_persists_without_blocking_legacy_upgrade() -> Result<()> {
+        let fresh = tempfile::tempdir()?;
+        let store = Store::new(fresh.path().join("ProUse"));
+        assert!(!store.is_onboarded());
+        store.mark_onboarded()?;
+        assert!(store.is_onboarded());
+
+        let legacy_base = tempfile::tempdir()?;
+        let old = Store::in_support(legacy_base.path(), false);
+        let old_store = Store::new(old.legacy.clone().unwrap());
+        let mut book = old_store.open(example())?;
+        book.session
+            .read_file_ids
+            .insert(book.snapshot.sorted[0].clone());
+        book.save()?;
+        let upgraded = Store::in_support(legacy_base.path(), false);
+        assert!(upgraded.is_onboarded());
+        upgraded.mark_onboarded()?;
+        assert!(!upgraded.root.exists());
+        assert_eq!(upgraded.recent()?.len(), 1);
         Ok(())
     }
 }

@@ -124,7 +124,10 @@ impl Reader {
         if !self.scope().includes(id) || self.snap().file(id).is_none() {
             return;
         }
-        self.state().toggle(&[id.to_owned()]);
+        let delta = self.state().toggle(&[id.to_owned()]);
+        if delta.new_value && !delta.ids.is_empty() {
+            self.auto_collapse_for(&delta.ids);
+        }
         if self.only_unread {
             self.nav = None;
             self.explorer.invalidate();
@@ -182,6 +185,17 @@ impl Reader {
             }))
     }
 
+    pub(super) fn exit_zen_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        self.btn(
+            "exit-zen",
+            "退出禅模式  ⌘⇧↩",
+            Kind::On,
+            cx,
+            |v, _, cx| v.toggle_zen(cx),
+        )
+        .h(px(26.))
+    }
+
     fn features_sidebar(&self, width: f32, cx: &Context<Self>) -> Div {
         let p = self.p;
         let s = self.session();
@@ -196,7 +210,8 @@ impl Reader {
             .child(
                 row()
                     .pl_3()
-                    .pr_2()
+                    .pr_1()
+                    .gap_1()
                     .flex_none()
                     .h(px(40.))
                     .child(strong("功能点", p.weak, 12.))
@@ -209,7 +224,26 @@ impl Reader {
                             cx,
                             |v, _, _| v.importance.clear(),
                         ))
-                    }),
+                    })
+                    .child(
+                        row()
+                            .id("collapse-left")
+                            .flex_none()
+                            .size(px(26.))
+                            .rounded_md()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.raised))
+                            .child(explorer::glyph(explorer::Glyph::CollapseLeft, p.weak))
+                            .tooltip(|w, cx| {
+                                gpui_component::tooltip::Tooltip::new("收起功能点  ⌘B")
+                                    .build(w, cx)
+                            })
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                v.focus.focus(w);
+                                v.toggle_sidebar(cx);
+                            })),
+                    ),
             )
             .child(
                 row()
@@ -236,6 +270,9 @@ impl Reader {
             )
             .child(div().h(px(1.)).bg(p.line).mx_3().my_2().flex_none());
         if s.confirmed.is_none() {
+            if self.book().ephemeral {
+                return bar;
+            }
             return bar.child(self.btn(
                 "to-plan",
                 "返回方案预览",
@@ -336,20 +373,37 @@ impl Reader {
                 )));
         }
         let Some(feature) = self.active_feature() else {
+            let folder_mode = self.book().ephemeral;
+            let heading = if folder_mode {
+                self.snap().manifest.title.clone()
+            } else {
+                "全部文件".into()
+            };
+            let description = if folder_mode {
+                "从右侧文件树打开源码。单击变量预览定义，双击或 ⌘ 点击跨文件跳转，按 ⌘⇧F 搜索整个工作区。"
+            } else if self.browse.catalog.workspace.is_some() {
+                "从右侧打开文件。改动文件可对比新旧版本，其他文件直接预览工作区源码。"
+            } else {
+                "从右侧选择改动文件，或关联项目查看完整工作区。"
+            };
             return inner
-                .child(strong("全部文件", p.text, 23.))
                 .child(
-                    label(
-                        if self.browse.catalog.workspace.is_some() {
-                            "从右侧打开文件。改动文件可对比新旧版本，其他文件直接预览工作区源码。"
-                        } else {
-                            "从右侧选择改动文件，或关联项目查看完整工作区。"
-                        },
-                        p.weak,
-                        14.,
-                    )
-                    .line_height(px(23.)),
+                    row()
+                        .gap_2()
+                        .child(strong(heading, p.text, 23.).flex_1())
+                        .when(self.zen, |el| el.child(self.exit_zen_button(cx))),
                 )
+                .child(label(description, p.weak, 14.).line_height(px(23.)))
+                .when(folder_mode, |el| {
+                    el.child(
+                        label(
+                            "如需按功能评审改动，可在 Agent 对话中运行 $prouse 生成 .prouse/ 草稿。",
+                            p.faint,
+                            13.,
+                        )
+                        .line_height(px(21.)),
+                    )
+                })
                 .when(self.session().workspace.is_none(), |el| {
                     el.child(row().child(self.btn(
                         "connect-all",
@@ -361,7 +415,16 @@ impl Reader {
                 });
         };
         let mut content = inner
-            .child(strong(feature.title.clone(), p.text, 23.).line_height(px(32.)))
+            .child(
+                row()
+                    .gap_2()
+                    .child(
+                        strong(feature.title.clone(), p.text, 23.)
+                            .line_height(px(32.))
+                            .flex_1(),
+                    )
+                    .when(self.zen, |el| el.child(self.exit_zen_button(cx))),
+            )
             .when(!feature.summary.is_empty(), |el| {
                 el.child(label(feature.summary.clone(), p.weak, 14.).line_height(px(23.)))
             });
@@ -532,7 +595,8 @@ impl Reader {
                 if read { Kind::On } else { Kind::Quiet },
                 cx,
                 move |v, _, cx| v.toggle_one(&a, cx),
-            ));
+            ))
+            .when(self.zen, |el| el.child(self.exit_zen_button(cx)));
         let mut panel = col().flex_1().child(top);
         if let Some((_, q)) = &self.explorer.checkpoint {
             panel = panel.child(
@@ -558,7 +622,9 @@ impl Reader {
                 p.weak,
                 14.,
             ))),
-            Pane::Code(entity) => panel.child(div().flex_1().min_h_0().child(entity.clone())),
+            Pane::Code(entity) => panel
+                .when(self.in_find_open, |el| el.child(self.find_bar(entity, cx)))
+                .child(div().flex_1().min_h_0().child(entity.clone())),
             Pane::Failed(err) => panel.child(
                 col()
                     .flex_1()
@@ -661,13 +727,15 @@ impl Reader {
             .flex_1()
             .min_h_0()
             .items_start()
-            .when(!self.session().hidden, |el| {
+            .when(!self.zen && !self.session().hidden, |el| {
                 el.child(self.features_sidebar(self.sidebar_width(width), cx))
                     .child(self.sash(false, cx))
             })
             .child(col().flex_1().h_full().overflow_hidden().child(content))
-            .child(self.sash(true, cx))
-            .child(self.explorer(self.explorer_width(width), cx))
+            .when(!self.zen, |el| {
+                el.child(self.sash(true, cx))
+                    .child(self.explorer(self.explorer_width(width), cx))
+            })
     }
 }
 fn col_item(i: usize, p: Palette, active: bool) -> Stateful<Div> {
