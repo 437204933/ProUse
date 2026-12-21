@@ -701,6 +701,54 @@ class LocalGit(unittest.TestCase):
         checked = pack.check(cat_local)
         self.assertEqual({f["kind"] for f in checked["files"]}, {"modified", "deleted", "added"})
 
+    def test_fixed_commits_and_portable_flag_survive_worktree_edits(self):
+        # 1. --commits defaults to portable and stays valid after edits and deletions
+        commits_out = self.repo / ".prouse" / "fixed-commits"
+        cmd_commits = [sys.executable, "-B", str(SCRIPTS / "workspace.py"),
+                       self.input, commits_out, "--commits", self.a, self.b]
+        res_commits = subprocess.run(cmd_commits, capture_output=True, text=True)
+        self.assertEqual(res_commits.returncode, 0, res_commits.stderr)
+        summary_commits = json.loads(res_commits.stdout)
+        self.assertEqual(summary_commits["transport"], "portable")
+        self.assertTrue((commits_out / "blobs").is_dir())
+        self.assertFalse((commits_out / "basis.bin").exists())
+
+        # 2. --remote-diff defaults to portable
+        self.git("update-ref", "refs/remotes/origin/main", self.a)
+        self.git("branch", "-M", "main")
+        remote_out = self.repo / ".prouse" / "remote-portable"
+        cmd_remote = [sys.executable, "-B", str(SCRIPTS / "workspace.py"),
+                      self.input, remote_out, "--remote-diff"]
+        res_remote = subprocess.run(cmd_remote, capture_output=True, text=True)
+        self.assertEqual(res_remote.returncode, 0, res_remote.stderr)
+        summary_remote = json.loads(res_remote.stdout)
+        self.assertEqual(summary_remote["transport"], "portable")
+
+        # 3. --local-changes stays lightweight by default, and supports --portable
+        self.live.write_bytes(b"first edit\n")
+        local_portable = self.repo / ".prouse" / "local-portable"
+        cmd_local_portable = [sys.executable, "-B", str(SCRIPTS / "workspace.py"),
+                              self.input, local_portable, "--local-changes", "--portable"]
+        res_lp = subprocess.run(cmd_local_portable, capture_output=True, text=True)
+        self.assertEqual(res_lp.returncode, 0, res_lp.stderr)
+        self.assertEqual(json.loads(res_lp.stdout)["transport"], "portable")
+
+        local_light = self.repo / ".prouse" / "local-light"
+        cmd_local_light = [sys.executable, "-B", str(SCRIPTS / "workspace.py"),
+                           self.input, local_light, "--local-changes"]
+        res_ll = subprocess.run(cmd_local_light, capture_output=True, text=True)
+        self.assertEqual(res_ll.returncode, 0, res_ll.stderr)
+        self.assertEqual(json.loads(res_ll.stdout)["transport"], "workspace")
+
+        # Mutate and delete working-tree files after draft generation
+        self.live.write_bytes(b"later edit\n")
+        (self.repo / "src" / "extra.ts").unlink()
+        self.assertEqual(pack.check(commits_out)["snapshotId"], summary_commits["snapshotId"])
+        self.assertEqual(pack.check(remote_out)["snapshotId"], summary_remote["snapshotId"])
+        self.assertEqual(pack.check(local_portable)["files"][0]["kind"], "modified")
+        with self.assertRaisesRegex(ValueError, "Workspace file changed"):
+            pack.check(local_light)
+
 
 if __name__ == "__main__":
     unittest.main()

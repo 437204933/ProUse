@@ -774,7 +774,7 @@ def verify_copy(package, encoded, content):
         require(source.read("blobs/" + h) == data, "Content changed while writing")
 
 
-def publish(header, files, plan, content, destination, *, previous=None, observed=None):
+def publish(header, files, plan, content, destination, *, previous=None, observed=None, portable=False):
     destination = boundary(destination)
     require(not destination.exists() and not destination.is_symlink(), "Choose a fresh output directory")
     manifest = {k: header[k] for k in ("title", "sourceLabel", "beforeLabel", "afterLabel")}
@@ -804,9 +804,10 @@ def publish(header, files, plan, content, destination, *, previous=None, observe
         require(workspace_depth == 1,
                 "Use .prouse/<draft-name> or .prouse/<category>/<draft-name> directly below the workspace")
         ws_root = workspace_output(destination)
-        compacted = compact(checked, content, ws_root, observed)
-        if compacted is not None:
-            encoded, basis = compacted
+        if not portable:
+            compacted = compact(checked, content, ws_root, observed)
+            if compacted is not None:
+                encoded, basis = compacted
         require(len(encoded) <= MAX_MANIFEST, "Workspace manifest too large")
     else:
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -844,7 +845,7 @@ def publish(header, files, plan, content, destination, *, previous=None, observe
     return checked
 
 
-def build(spec, data, destination):
+def build(spec, data, destination, *, portable=False):
     index, files, content = {}, [], {}
     for item in spec["files"]:
         key = item["key"]
@@ -861,8 +862,8 @@ def build(spec, data, destination):
     preflight(files, spec["plan"])
     plan = remap(spec["plan"], index, ensure_shared=True)
     if isinstance(data, LocalData):
-        return publish(spec, files, plan, content, destination, observed=data.observed)
-    return publish(spec, files, plan, content, destination)
+        return publish(spec, files, plan, content, destination, observed=data.observed, portable=portable)
+    return publish(spec, files, plan, content, destination, portable=portable)
 
 
 def read_stage(path):

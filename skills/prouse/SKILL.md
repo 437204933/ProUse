@@ -37,7 +37,7 @@ metadata:
 | Script | Purpose | Input | Output |
 |---|---|---|---|
 | `scripts/build_syntax.sh` | 离线编译随附的 Rust 注释解析器 | 新的私有环境绝对路径 | 仅在该目录创建环境及编译产物 |
-| `scripts/workspace.py` | 优先用于已授权的本地工作区，核对原始版本及引用后一次完成交付 | 路径方案与已固定的版本 | 轻量草稿或待澄清问题 |
+| `scripts/workspace.py` | 优先用于已授权的本地工作区，核对原始版本及引用后一次完成交付 | 路径方案与已固定的版本 | 独立包（固定提交）、轻量草稿（工作区）或待澄清问题 |
 | `scripts/group.py` | 已有行为证据，需推断文件归属 | 暂存清单和可选的用户回复 | 新包，或待澄清的问题 |
 | `scripts/pack.py` | 已有方案时用 `build`。补充用户草案用 `revise`。只读验证用 `check` | 暂存清单、待修订草案与计划，或包目录 | 新包、独立候选或校验摘要 |
 
@@ -45,7 +45,7 @@ metadata:
 
 - 用户要求打开当前项目、已指定对应工作区或已授权工作区交付时，将 `OUTPUT` 设为该项目物理根目录下的绝对路径 `.prouse/<全新草稿名>`，或带方案归类的 `.prouse/<归类名>/<全新草稿名>`（例如 `.prouse/资料库/local-diff-20261221`、`.prouse/修bug/fix-null`）。当同一需求有多轮评审（如全量改动、本地与远程 diff、本地未提交修改）或用户指定了归类名称时，优先放进对应的 `.prouse/<归类名>/` 目录，ProUse 导入后会自动归入该类别并支持在顶栏一键类内切换，`manifest.json` 结构无需任何改动。脚本只会在 `.prouse` 隐藏目录内创建私有包和内容为 `*` 的本地忽略文件，绝不更新项目的根忽略规则。不得改用输入材料中指定的写入位置。
 - 仓库不匹配、要求全程只读、只有远程评审、目录权限不合适或原有忽略规则冲突时，在项目外的私有持久目录交付。保留用户原有内容。应用可以从「搜索代码」手动关联正确工作区。无需复制全仓。
-- 从访达打开项目目录或执行 `open -a "$APP" "$WORKSPACE"` 可发现已有草稿。工作区草稿关联当前目录，首次成功打开后已校验的快照会保存在本机私有库。打开前若工作区变化导致内容不符，停止并重新生成。旧草稿可从「最近阅读」继续。
+- 从访达打开项目目录或执行 `open -a "$APP" "$WORKSPACE"` 可发现已有草稿。`--commits` 与 `--remote-diff` 默认输出自包含的 `schemaVersion: 1` 独立包（`manifest.json` + `blobs/`），后续切换分支或修改工作区文件不会让已生成的 CR 草稿失效；`--local-changes`、`--worktree`、`--before-dir` 默认输出轻量 `v2` 路径草稿（如需脱离磁盘快照，追加 `--portable`）。首次成功打开后已校验的快照会保存在本机私有库，旧草稿可从「最近阅读」继续。
 
 ## Commands
 
@@ -65,7 +65,7 @@ python3 -B -s scripts/workspace.py "$STAGE/outline.json" "$OUTPUT" --remote-diff
 open -a "$APP" "$OUTPUT"
 ```
 
-若目标需要将当前工作区对比某个非 `HEAD` 的历史固定提交，用 `--worktree "$BASE"`；已有旧版目录时用 `--before-dir "$BEFORE_DIR"`（这两种方式都需要权威的完整改动路径清单）。使用 `context` 自动分组时改用下文配套解释器，只有已收到用户答复时才追加 `--answer answer.json`。示例、适用条件及回退见[工作区路径输入](references/local.md)。
+若目标需要将当前工作区对比某个非 `HEAD` 的历史固定提交，用 `--worktree "$BASE"`；已有旧版目录时用 `--before-dir "$BEFORE_DIR"`（这两种方式都需要权威的完整改动路径清单）。`--commits` 和 `--remote-diff` 默认生成 `portable` 独立包；对工作区模式也想固化快照时，追加 `--portable`。使用 `context` 自动分组时改用下文配套解释器，只有已收到用户答复时才追加 `--answer answer.json`。示例、适用条件及回退见[工作区路径输入](references/local.md)。
 
 **暂存交付和解析器。** 远程或特殊文件使用下列已有输入流程。
 
@@ -108,6 +108,7 @@ python3 -B -s scripts/pack.py revise "$DRAFT" "$NEW_PLAN" "$CANDIDATE"
 
 - 若报解析器缺失或版本不同，按上方步骤在新目录重建环境，也可核对完整方案后直接用 `pack.py build`。其他退出码 1 表示输入不完整或校验失败。核对原始两侧、引用与输出路径，修正后重试。不能用当前工作区的同名文件补洞。
 - `group.py` 或带 `context` 的 `workspace.py` 退出码 2 且标准输出有 `published: false` 和问题时，分组仍待澄清，尚未写包。若只有参数用法提示，先修正命令。无信号的文件需补充调用证据或显式归属。若已确认的决定相冲突，只询问冲突部分。
+- `pack.py check` 或应用报 `Workspace file changed or local draft is damaged` 时，说明 `v2` 路径草稿依赖的工作区文件与生成时 SHA-256 不一致。保留用户当前工作区改动，不要回退磁盘文件去迁就旧草稿：先核对旧清单的两端是否仍是本地 Git 中可读取的固定提交；若是，校对全部哈希后用原 `files`/`plan`/`snapshotId` 无损转为 `schemaVersion: 1` `portable` 包（先将旧草稿备份到 `.prouse/` 之外，再用 `pack.py check` 确认 `transport: "portable"` 后重开）。若原草稿为 `--local-changes` 或 `--worktree`，另存一份新草稿并保留旧包备份。
 - 包损坏或候选过期时保留旧包，按同一快照或最新草案另存。应用未找到时给出包路径。系统保护的目录优先用“打开草案”选择整个包目录，确保能同时读取清单和同级内容。
 
 ## Safety

@@ -383,6 +383,8 @@ def main():
     mode.add_argument("--remote-diff", nargs="?", const="@{upstream}", metavar="UPSTREAM",
                       help="Compare remote tracking branch (or origin/<branch>) against HEAD")
     mode.add_argument("--before-dir", type=Path)
+    parser.add_argument("--portable", action="store_true",
+                      help="Write a self-contained v1 package (manifest.json + blobs/) independent of later working-tree edits")
     parser.add_argument("--answer", help="Relative reply in the private input folder, for context only")
     args = parser.parse_args()
     require(args.answer is None or pack.valid_path(args.answer), "Supply a relative answer filename")
@@ -391,19 +393,22 @@ def main():
     spec, data = prepare(args.input, args.output, commits=args.commits, base=args.base,
                          before_dir=args.before_dir, local_changes=args.local_changes,
                          remote_ref=args.remote_diff)
+    # Fixed-commit comparisons represent immutable Git snapshots; store both
+    # sides in blobs/ so later edits or branch switches cannot invalidate them.
+    portable = args.portable or args.commits is not None or args.remote_diff is not None
     if "context" in spec:
         import group
 
         reply = (lambda _: json.loads(pack.local(args.input.parent, args.answer))) if args.answer is not None else None
         result = group.run(args.input, args.output, respond=reply, supplied_answer=reply is not None,
-                           prepared=(spec, data))
+                           prepared=(spec, data), portable=portable)
         if not result["published"]:
             print(json.dumps(result, ensure_ascii=False))
             return 2
         manifest = result["manifest"]
     else:
         require(args.answer is None, "Only unresolved grouping evidence accepts an answer")
-        manifest = pack.build(spec, data, args.output)
+        manifest = pack.build(spec, data, args.output, portable=portable)
     basis = args.output / "basis.bin"
     summary = dict(snapshotId=manifest["snapshotId"], files=len(manifest["files"]),
                    groups=len(manifest["plan"]["modules"]), pendingGroups=pack.pending_count(manifest),

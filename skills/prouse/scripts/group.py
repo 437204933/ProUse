@@ -907,7 +907,7 @@ def guide(context, goals, owners, lexicon, docs):
     )
 
 
-def run(stage, destination, respond=None, *, supplied_answer=False, prepared=None):
+def run(stage, destination, respond=None, *, supplied_answer=False, prepared=None, portable=False):
     """Time through validation and publication. Pause without writing if uncertain."""
     start = perf_counter()
     spec, data = pack.read_stage(stage) if prepared is None else prepared
@@ -963,7 +963,7 @@ def run(stage, destination, respond=None, *, supplied_answer=False, prepared=Non
     assigned = perf_counter()
     spec["plan"] = guide(spec["context"], goals, owners, lexicon, docs)
     guided = perf_counter()
-    manifest = pack.build(spec, data, destination)
+    manifest = pack.build(spec, data, destination, portable=portable)
     done = perf_counter()
     return dict(
         published=True,
