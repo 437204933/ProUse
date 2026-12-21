@@ -69,7 +69,7 @@ jobs:
         if: steps.version.outputs.skip == 'false'
         run: |
           cargo fetch --locked --manifest-path skills/prouse/scripts/syntax/Cargo.toml
-          skills/prouse/scripts/build_syntax.sh "$RUNNER_TEMP/prouse-python"
+          sh skills/prouse/scripts/build_syntax.sh "$RUNNER_TEMP/prouse-python"
           "$RUNNER_TEMP/prouse-python/bin/python3" -B -s -m unittest discover -s tests
 
       - name: Bundle app, DMG, and ZIP
@@ -95,7 +95,7 @@ jobs:
           fi
           key_file="$RUNNER_TEMP/update-signing-key.pem"
           (umask 077 && printf '%s\n' "$PROUSE_UPDATE_SIGNING_KEY_PEM" > "$key_file")
-          PROUSE_UPDATE_SIGNING_KEY="$key_file" tools/sign_update.sh dist
+          PROUSE_UPDATE_SIGNING_KEY="$key_file" sh tools/sign_update.sh dist
           python3 - <<'PY'
           import pathlib, re, subprocess, tempfile
 
