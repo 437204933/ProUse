@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/437204933/ProUse/releases/latest">下载 macOS 版</a> ·
+  <a href="https://github.com/LvEunjung/ProUse/releases/latest">下载 macOS 版</a> ·
   <a href="docs/prouse/UI_SPEC.md">界面导览</a> ·
   <a href="skills/prouse/SKILL.md">分组技能</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a> ·
@@ -28,7 +28,7 @@ ProUse 是一款面向 macOS 的只读代码评审阅读器。它先把一次改
 把下面这段话直接复制发给你的 Coding Agent（如 Codex、Claude Code、Gemini CLI 等），它会自动帮你安装 `ProUse.app`、`prouse` 命令行和 `$prouse` 技能：
 
 ```text
-请帮我安装 ProUse 和对应的 Agent 技能（仓库：https://github.com/437204933/ProUse）。
+请帮我安装 ProUse 和对应的 Agent 技能（仓库：https://github.com/LvEunjung/ProUse）。
 1. 查看最新 GitHub Release，下载适用于 Apple Silicon 的 ProUse.app（放入 /Applications）和 prouse 命令（放入 ~/.local/bin/prouse 并 chmod +x）；若无法下载，则在本地克隆仓库并按 README 构建。
 2. 将仓库中的 skills/prouse 目录安装到我的 Agent Skills 目录，完成后验证 `which prouse` 并告诉我如何使用 `$prouse`。
 ```
@@ -43,7 +43,7 @@ $prouse 把 [CR 链接或版本范围] 按需求整理成少量功能点，每�
 
 ## 先试一分钟
 
-从 [GitHub Releases](https://github.com/437204933/ProUse/releases/latest) 下载 Apple Silicon 版 DMG，打开后把 `ProUse.app` 拖到「应用程序」再启动（0.6.1 及更早版本为 ZIP，解压后同样移入「应用程序」）。应用采用本机临时签名，未经 Apple 公证；若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
+从 [GitHub Releases](https://github.com/LvEunjung/ProUse/releases/latest) 下载 Apple Silicon 版 DMG，打开后把 `ProUse.app` 拖到「应用程序」再启动（0.6.1 及更早版本为 ZIP，解压后同样移入「应用程序」）。应用采用本机临时签名，未经 Apple 公证；若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
 
 1. 在首页点「试读示例」。商品搜索案例包含 3 个功能点，每个只有一句话简介，点击「开始阅读」。
 2. 左侧选「搜索与结果浏览」，右侧会列出 6 个改动文件。点中间第一条检查点，文件树会缩小到搜索入口与历史记录两个文件，并定位到对应逻辑。

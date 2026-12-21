@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/437204933/ProUse/releases/latest">Download for macOS</a> ·
+  <a href="https://github.com/LvEunjung/ProUse/releases/latest">Download for macOS</a> ·
   <a href="docs/prouse/UI_SPEC.md">UI Guide</a> ·
   <a href="skills/prouse/SKILL.md">Grouping Skill</a> ·
   <a href="CONTRIBUTING.md">Contributing</a> ·
@@ -28,7 +28,7 @@ ProUse is a read-only macOS code-review reader built with GPUI. Instead of dumpi
 Paste the prompt below into your Coding Agent (Codex, Claude Code, Gemini CLI, etc.) to install `ProUse.app`, the `prouse` CLI, and the `$prouse` skill:
 
 ```text
-Please install ProUse and its Agent skill from https://github.com/437204933/ProUse.
+Please install ProUse and its Agent skill from https://github.com/LvEunjung/ProUse.
 1. From the latest GitHub Release, download ProUse.app (move to /Applications) and the `prouse` CLI (put in ~/.local/bin/prouse and run chmod +x). If downloads are unavailable, clone the repo and build from source following README.en.md.
 2. Install `skills/prouse` into my Agent skills directory. Verify `which prouse` and tell me how to run `$prouse`.
 ```
@@ -43,7 +43,7 @@ $prouse Organize [PR/CR link or commit range] into a few feature groups with a o
 
 ## Try It in One Minute
 
-Download the Apple Silicon DMG from [GitHub Releases](https://github.com/437204933/ProUse/releases/latest), open it, drag `ProUse.app` onto Applications, and launch it from there (0.6.1 and earlier ship a ZIP: unzip, then move the app to Applications yourself). Builds are ad-hoc signed (not Apple-notarized); if Gatekeeper blocks launch, you can inspect the source and [build locally](#build-and-test). The built-in example works completely offline with no account or agent required.
+Download the Apple Silicon DMG from [GitHub Releases](https://github.com/LvEunjung/ProUse/releases/latest), open it, drag `ProUse.app` onto Applications, and launch it from there (0.6.1 and earlier ship a ZIP: unzip, then move the app to Applications yourself). Builds are ad-hoc signed (not Apple-notarized); if Gatekeeper blocks launch, you can inspect the source and [build locally](#build-and-test). The built-in example works completely offline with no account or agent required.
 
 1. Click **Try Example** (`试读示例`). The sample search-and-favorites review contains 3 features with one-line summaries; click **Start Reading**.
 2. Select a feature on the left to filter the right-hand file tree. Click the first checkpoint to narrow the tree further and jump straight to the relevant lines.

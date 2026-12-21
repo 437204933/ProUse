@@ -2,9 +2,9 @@
 use super::*;
 use prouse::integrations::{self, ExternalWorkspace, SourceApp};
 
-pub(super) const INSTALL_PROMPT_ZH: &str = "请帮我安装 ProUse 和对应的 Agent 技能（仓库：https://github.com/437204933/ProUse）。\n1. 查看最新 GitHub Release，下载适用于 Apple Silicon 的 ProUse.app（放入 /Applications）和 prouse 命令（放入 ~/.local/bin/prouse 并 chmod +x）；若无法下载，则在本地克隆仓库并按 README 构建。\n2. 将仓库中的 skills/prouse 目录安装到我的 Agent Skills 目录，完成后验证 `which prouse` 并告诉我如何使用 `$prouse`。";
+pub(super) const INSTALL_PROMPT_ZH: &str = "请帮我安装 ProUse 和对应的 Agent 技能（仓库：https://github.com/LvEunjung/ProUse）。\n1. 查看最新 GitHub Release，下载适用于 Apple Silicon 的 ProUse.app（放入 /Applications）和 prouse 命令（放入 ~/.local/bin/prouse 并 chmod +x）；若无法下载，则在本地克隆仓库并按 README 构建。\n2. 将仓库中的 skills/prouse 目录安装到我的 Agent Skills 目录，完成后验证 `which prouse` 并告诉我如何使用 `$prouse`。";
 
-pub(super) const INSTALL_PROMPT_EN: &str = "Please install ProUse and its Agent skill from https://github.com/437204933/ProUse.\n1. From the latest GitHub Release, download ProUse.app (move to /Applications) and the `prouse` CLI (put in ~/.local/bin/prouse and run chmod +x). If downloads are unavailable, clone the repo and build from source following README.en.md.\n2. Install `skills/prouse` into my Agent skills directory. Verify `which prouse` and tell me how to run `$prouse`.";
+pub(super) const INSTALL_PROMPT_EN: &str = "Please install ProUse and its Agent skill from https://github.com/LvEunjung/ProUse.\n1. From the latest GitHub Release, download ProUse.app (move to /Applications) and the `prouse` CLI (put in ~/.local/bin/prouse and run chmod +x). If downloads are unavailable, clone the repo and build from source following README.en.md.\n2. Install `skills/prouse` into my Agent skills directory. Verify `which prouse` and tell me how to run `$prouse`.";
 
 pub(super) const USE_PROMPT_ZH: &str = "$prouse 把这次改动按功能整理成少量阅读点，每项写一句话，细节放进检查点。在当前项目的 .prouse/ 生成草稿并打开预览。";
 
