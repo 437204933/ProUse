@@ -135,6 +135,82 @@ impl Reader {
         self.persist(cx);
         cx.notify();
     }
+    fn review_order(&self) -> Vec<String> {
+        let mut ids = self.visible_ids();
+        ids.sort_by(|a, b| {
+            let pa = self.snap().file(a).map_or("", FileEntry::path);
+            let pb = self.snap().file(b).map_or("", FileEntry::path);
+            pa.cmp(pb).then_with(|| a.cmp(b))
+        });
+        ids.dedup();
+        ids
+    }
+    fn module_for_file(&self, id: &str) -> String {
+        if self.session().mode == Mode::Flat {
+            return FLAT.into();
+        }
+        let plan = self.session().plan();
+        if plan
+            .group(self.session().key())
+            .is_some_and(|m| m.contains(id))
+        {
+            return self.session().key().into();
+        }
+        self.active_feature()
+            .and_then(|f| f.groups(plan).find(|m| m.contains(id)).map(|m| m.id.clone()))
+            .unwrap_or_else(|| self.session().key().into())
+    }
+    pub(super) fn review_state(&self) -> Option<bool> {
+        if self.book.is_none()
+            || self.book().ephemeral
+            || self.session().mode == Mode::Draft
+            || self.selection.file.is_none()
+            || !self.browse.history.is_empty()
+        {
+            return None;
+        }
+        let ids = self.review_order();
+        let read = &self.session().read_file_ids;
+        Some(!ids.is_empty() && ids.iter().all(|id| read.contains(id)))
+    }
+    pub(super) fn complete_review(&mut self, cx: &mut Context<Self>) {
+        let Some(all_read) = self.review_state() else {
+            return;
+        };
+        if all_read {
+            self.zen = false;
+            self.state().hidden = false;
+            self.persist(cx);
+            cx.notify();
+            return;
+        }
+        let Some(current_id) = self.selection.file.clone() else {
+            return;
+        };
+        if !self.session().read_file_ids.contains(&current_id)
+            && self.scope().includes(&current_id)
+        {
+            self.toggle_one(&current_id, cx);
+        }
+        let ids = self.review_order();
+        let read = &self.session().read_file_ids;
+        let start = ids
+            .iter()
+            .position(|id| id == &current_id)
+            .map_or(0, |i| i + 1);
+        let next = ids
+            .iter()
+            .skip(start)
+            .chain(ids.iter().take(start))
+            .find(|id| *id != &current_id && !read.contains(*id))
+            .cloned();
+        if let Some(next_id) = next {
+            let module = self.module_for_file(&next_id);
+            self.open_file(&module, &next_id, None, cx);
+        } else {
+            cx.notify();
+        }
+    }
     pub(super) fn reading_key(&mut self, key: &str, cx: &mut Context<Self>) {
         if matches!(key, "home" | "end" | "pageup" | "pagedown")
             || key == "space" && self.nav.is_none()
@@ -624,7 +700,13 @@ impl Reader {
             ))),
             Pane::Code(entity) => panel
                 .when(self.in_find_open, |el| el.child(self.find_bar(entity, cx)))
-                .child(div().flex_1().min_h_0().child(entity.clone())),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .capture_any_mouse_down(cx.listener(|v, _, w, _| v.focus.focus(w)))
+                        .child(entity.clone()),
+                ),
             Pane::Failed(err) => panel.child(
                 col()
                     .flex_1()
@@ -709,6 +791,32 @@ impl Reader {
                             14.,
                         )),
                 );
+                if let Some(all_read) = self.review_state() {
+                    panel = panel.child(spacer()).child(
+                        row()
+                            .flex_none()
+                            .px_3()
+                            .h(px(34.))
+                            .justify_center()
+                            .border_t_1()
+                            .border_color(p.line)
+                            .child(
+                                self.btn(
+                                    "review-complete",
+                                    if all_read {
+                                        "✓ 全部已阅读"
+                                    } else {
+                                        "已阅读完成"
+                                    },
+                                    if all_read { Kind::On } else { Kind::Primary },
+                                    cx,
+                                    |v, _, cx| v.complete_review(cx),
+                                )
+                                .h(px(24.))
+                                .px_3(),
+                            ),
+                    );
+                }
                 panel
             }
         }

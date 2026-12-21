@@ -860,9 +860,40 @@ impl Ui {
         self.until(|v| matches!(v.pane, Pane::Code(_))).await;
         self.read(|v, _| assert_eq!(v.visible_ids().len(), 2));
         self.capture("checkpoint");
+        // Verify bottom "已阅读完成" / "全部已阅读" button advances through unread files and reopens sidebar.
+        let cp_ids = self.read(|v, _| v.visible_ids());
+        let first_file = self.read(|v, _| v.selection.file.clone().unwrap());
+        self.key("cmd-b");
+        self.read(|v, _| assert!(v.session().hidden && v.review_state() == Some(false)));
+        self.capture("review-complete");
+        self.tap("review-complete");
+        self.until(|v| matches!(v.pane, Pane::Code(_)) && v.selection.file.as_deref() != Some(&first_file))
+            .await;
+        let second_file = self.read(|v, _| {
+            assert!(v.session().read_file_ids.contains(&first_file));
+            assert_eq!(v.review_state(), Some(false));
+            v.selection.file.clone().unwrap()
+        });
+        self.tap("review-complete");
+        self.read(|v, _| {
+            assert!(v.session().read_file_ids.contains(&second_file));
+            assert_eq!(v.selection.file.as_deref(), Some(second_file.as_str()));
+            assert_eq!(v.review_state(), Some(true));
+            assert!(v.session().hidden);
+        });
+        self.capture("review-done");
+        self.tap("review-complete");
+        self.read(|v, _| assert!(!v.session().hidden && !v.zen));
+        self.act(|v, _, cx| {
+            let delta = v.state().toggle(&cp_ids);
+            assert!(!delta.new_value);
+            v.explorer.invalidate();
+            v.persist(cx);
+        });
         self.tap("clear-checkpoint");
         self.read(|v, _| assert_eq!(v.visible_ids().len(), 6));
         self.tap(("leaf", self.leaf("src/search/index.ts")));
+        self.until(|v| matches!(v.pane, Pane::Code(_))).await;
         self.capture("feature-diff");
         self.drag_compare();
         let point_for = |side: usize, line: usize, offset: f32| {
@@ -877,16 +908,50 @@ impl Ui {
         self.press(pos, false, 1, true);
         self.read(|v, _| assert!(!v.browse.peek_open() && v.browse.history.is_empty()));
         assert_eq!(self.code(|c| c.selected_word().map(str::to_owned)), Some("formatName".into()));
+        self.key("cmd-c");
+        self.read(|v, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("formatName".into())
+            );
+            assert_eq!(v.message, "已复制：formatName");
+        });
+        self.tap("dismiss");
         self.capture("select-highlight");
         self.press(pos, false, 2, false);
         self.press(pos, false, 2, true);
         self.read(|v, _| assert!(!v.browse.peek_open() && v.browse.history.is_empty()));
         assert_eq!(self.code(|c| c.selected_word().map(str::to_owned)), Some("formatName".into()));
+        self.key("cmd-c");
+        self.read(|v, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("formatName".into())
+            );
+            assert_eq!(v.message, "已复制：formatName");
+        });
+        self.tap("dismiss");
         // Command+F inside code opens the find bar prefilled with the selected word.
         self.key("cmd-f");
         self.read(|v, _| assert!(v.in_find_open));
         assert_eq!(self.code(|c| c.find_status()), (1, 4));
         self.capture("in-find");
+        // Clicking back into code from the focused find input must restore focus so Cmd+C copies the selected word.
+        let pos_find = point_for(1, 1, 86.);
+        self.act(|_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
+        self.press(pos_find, false, 1, false);
+        self.press(pos_find, false, 1, true);
+        self.key("cmd-c");
+        self.read(|v, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("formatName".into())
+            );
+            assert_eq!(v.message, "已复制：formatName");
+        });
+        self.tap("dismiss");
+        // Re-focus find bar to verify find controls and Esc closing still work.
+        self.key("cmd-f");
         self.tap("find-next");
         assert_eq!(self.code(|c| c.find_status()), (2, 4));
         self.tap("find-prev");

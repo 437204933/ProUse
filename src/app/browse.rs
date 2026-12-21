@@ -280,6 +280,12 @@ impl Reader {
             }
         })
         .detach();
+        cx.subscribe(view, |v, source, _: &ReviewComplete, cx| {
+            if matches!(&v.pane, Pane::Code(current) if current == &source) {
+                v.complete_review(cx);
+            }
+        })
+        .detach();
     }
     fn locate(
         &mut self,
@@ -926,7 +932,13 @@ impl Reader {
                         .when(self.zen, |el| el.child(self.exit_zen_button(cx))),
                 )
                 .when(self.in_find_open, |el| el.child(self.find_bar(view, cx)))
-                .child(div().flex_1().min_h_0().child(view.clone())),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .capture_any_mouse_down(cx.listener(|v, _, w, _| v.focus.focus(w)))
+                        .child(view.clone()),
+                ),
         )
     }
 }

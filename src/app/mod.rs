@@ -5,7 +5,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
 };
 use prouse::{
-    code::{CodeView, Inspect, Scrolled, SplitMoved},
+    code::{CodeView, Inspect, ReviewComplete, Scrolled, SplitMoved},
     features::{FeatureView, features},
     model::*,
     navigation::{Catalog, Link, Location, Matches, Origin, Source as CodeSource},
@@ -884,6 +884,16 @@ impl Reader {
             }
         } else if mods.platform {
             match key {
+                "c" if !mods.shift && !mods.control && !mods.alt => {
+                    if let Some(word) = self
+                        .active_code()
+                        .and_then(|c| c.read(cx).selected_word())
+                        .map(str::to_owned)
+                    {
+                        cx.write_to_clipboard(ClipboardItem::new_string(word.clone()));
+                        self.toast(format!("已复制：{word}"), cx);
+                    }
+                }
                 "[" => {
                     self.browse.back();
                     self.restore_focus(w, cx);
@@ -1571,6 +1581,12 @@ impl Render for Reader {
         } else if self.session().mode == Mode::Draft {
             root = root.child(self.preview(cx));
         } else {
+            if let Pane::Code(view) = &self.pane {
+                let next = self.review_state();
+                if view.read(cx).review_state != next {
+                    view.update(cx, |code, _| code.review_state = next);
+                }
+            }
             root = root.child(self.reading(w, cx));
             if self.dialog.is_none()
                 && !self.palette_open

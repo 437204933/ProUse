@@ -10,6 +10,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub struct Scrolled;
 pub struct SplitMoved(pub u16);
+pub struct ReviewComplete;
 #[derive(Clone, Debug)]
 pub enum Inspect {
     Hover(Link, Point<Pixels>),
@@ -208,10 +209,12 @@ pub struct CodeView {
     find_rows: Rc<Vec<usize>>,
     find_index: usize,
     highlight: Option<(usize, Range<usize>)>,
+    pub review_state: Option<bool>,
 }
 impl EventEmitter<Scrolled> for CodeView {}
 impl EventEmitter<SplitMoved> for CodeView {}
 impl EventEmitter<Inspect> for CodeView {}
+impl EventEmitter<ReviewComplete> for CodeView {}
 
 impl CodeView {
     pub fn new(
@@ -267,6 +270,7 @@ impl CodeView {
             find_rows: Rc::default(),
             find_index: 0,
             highlight: None,
+            review_state: None,
         };
         view.jump(anchor, target.is_some() || saved.is_none(), cx);
         view
@@ -1569,6 +1573,26 @@ impl Render for CodeView {
             }
         }
         footer = footer.child(spacer());
+        if let Some(all_read) = self.review_state {
+            footer = footer
+                .child(
+                    button(
+                        "review-complete",
+                        if all_read {
+                            "✓ 全部已阅读"
+                        } else {
+                            "已阅读完成"
+                        },
+                        if all_read { Kind::On } else { Kind::Primary },
+                        p,
+                        cx.listener(|_, _, _, cx| cx.emit(ReviewComplete)),
+                    )
+                    .h(px(24.))
+                    .px_3()
+                    .flex_none(),
+                )
+                .child(spacer());
+        }
         if self.column > 0 {
             footer = footer.child(
                 button(
@@ -1578,10 +1602,15 @@ impl Render for CodeView {
                     p,
                     cx.listener(|v, _, _, cx| v.horizontal(isize::MIN, cx)),
                 )
-                .h(px(24.)),
+                .h(px(24.))
+                .flex_none(),
             );
         } else {
-            footer = footer.child(label("单击选中高亮 · ⌘悬停预览 · ⌘点击跳转", p.faint, 11.).truncate());
+            footer = footer.child(
+                label("单击选中高亮 · ⌘悬停预览 · ⌘点击跳转", p.faint, 11.)
+                    .min_w_0()
+                    .truncate(),
+            );
         }
         col()
             .size_full()
