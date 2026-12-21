@@ -1618,19 +1618,6 @@ impl Render for CodeView {
                 .h(px(24.))
                 .flex_none(),
             );
-        } else {
-            footer = footer.child(
-                label(
-                    tr(
-                        "单击选中高亮 · ⌘悬停预览 · ⌘点击跳转",
-                        "Click to highlight · ⌘-hover to peek · ⌘-click to jump",
-                    ),
-                    p.faint,
-                    11.,
-                )
-                .min_w_0()
-                .truncate(),
-            );
         }
         col()
             .size_full()

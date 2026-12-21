@@ -14,7 +14,6 @@ pub(super) const USE_PROMPT_EN: &str =
 fn prompt_card(
     id: &'static str,
     copy_label: &'static str,
-    copied_msg: &'static str,
     text: &'static str,
     reader: &Reader,
     cx: &Context<Reader>,
@@ -37,9 +36,8 @@ fn prompt_card(
             copy_label,
             Kind::Primary,
             cx,
-            move |v, _, cx| {
+            move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
-                v.toast(copied_msg, cx);
             },
         )))
 }
@@ -216,7 +214,6 @@ impl Reader {
                     .child(prompt_card(
                         "onboard-copy-install",
                         tr("复制安装 Prompt", "Copy Install Prompt"),
-                        tr("已复制安装 Prompt", "Install prompt copied"),
                         tr(INSTALL_PROMPT_ZH, INSTALL_PROMPT_EN),
                         self,
                         cx,
@@ -241,7 +238,6 @@ impl Reader {
                     .child(prompt_card(
                         "onboard-copy-use",
                         tr("复制使用 Prompt", "Copy Usage Prompt"),
-                        tr("已复制使用 Prompt", "Usage prompt copied"),
                         tr(USE_PROMPT_ZH, USE_PROMPT_EN),
                         self,
                         cx,

@@ -378,3 +378,109 @@ fn cached_repairs_restore_missing_bytes_but_leave_links_untouched() {
     store.open(&p).unwrap();
     assert_eq!(fs::read(path).unwrap(), original);
 }
+
+#[test]
+fn category_subfolders_discover_open_and_persist_in_store() {
+    use std::os::unix::fs::DirBuilderExt;
+    let (_t, store, p, _) = create();
+    let project = root(&p).to_owned();
+    let cat_dir = project.join(".prouse/搜索功能");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&cat_dir)
+        .unwrap();
+    let nested = cat_dir.join("local-diff");
+    fs::rename(&p, &nested).unwrap();
+
+    assert_eq!(
+        prouse::workspace::inferred_category(&nested).as_deref(),
+        Some("搜索功能")
+    );
+    let found = prouse::workspace::drafts(&project).unwrap();
+    assert_eq!(found.entries.len(), 1);
+    assert_eq!(found.invalid, 0);
+    assert_eq!(found.entries[0].category.as_deref(), Some("搜索功能"));
+
+    // Selecting either project root or .prouse/<category> opens the single categorized draft.
+    assert!(
+        matches!(discover(&project).unwrap(), Start::Package(x, Some(r)) if x == nested && r == project.canonicalize().unwrap())
+    );
+    assert!(
+        matches!(discover(&cat_dir).unwrap(), Start::Package(x, Some(r)) if x == nested && r == project.canonicalize().unwrap())
+    );
+
+    let book = store.open(&nested).unwrap();
+    let sid = &book.snapshot.manifest.snapshot_id;
+    store.set_category(sid, Some("搜索功能")).unwrap();
+    assert_eq!(
+        store.categories().unwrap().get(sid).map(String::as_str),
+        Some("搜索功能")
+    );
+    store.forget(sid, true).unwrap();
+    assert!(store.categories().unwrap().is_empty());
+}
+
+#[test]
+fn delete_draft_validates_boundary_cleans_empty_category_and_keeps_siblings() {
+    use std::os::unix::fs::DirBuilderExt;
+    let (_t, store, p, _) = create();
+    let project = root(&p).to_owned();
+    let cat_dir = project.join(".prouse/资料库");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&cat_dir)
+        .unwrap();
+    let target = cat_dir.join("draft-a");
+    fs::rename(&p, &target).unwrap();
+
+    let mut book = store.open(&target).unwrap();
+    let sid = book.snapshot.manifest.snapshot_id.clone();
+    book.session.workspace = Some(project.clone());
+    book.save().unwrap();
+    assert_eq!(
+        store.workspace_of(&sid).as_deref(),
+        Some(project.as_path())
+    );
+    assert_eq!(
+        prouse::workspace::find_draft(&project, &sid).as_deref(),
+        Some(target.as_path())
+    );
+    assert_eq!(
+        prouse::workspace::draft_label(&target),
+        ".prouse/资料库/draft-a"
+    );
+
+    // Reject container root, non-.prouse folder, parent traversal, and mismatched snapshot ID.
+    assert!(prouse::workspace::delete_draft(&project.join(".prouse"), None).is_err());
+    assert!(prouse::workspace::delete_draft(&project, None).is_err());
+    assert!(
+        prouse::workspace::delete_draft(&cat_dir.join("../资料库/draft-a"), Some(&sid)).is_err()
+    );
+    let wrong_id = format!("s-{}", "0".repeat(64));
+    assert!(prouse::workspace::delete_draft(&target, Some(&wrong_id)).is_err());
+    assert!(target.is_dir());
+
+    // Delete with matching ID removes the draft and cleans the now-empty category dir, keeping .prouse/.
+    prouse::workspace::delete_draft(&target, Some(&sid)).unwrap();
+    assert!(!target.exists());
+    assert!(!cat_dir.exists());
+    assert!(project.join(".prouse").is_dir());
+
+    // Reject deleting a category dir containing a non-draft sibling file.
+    let other_cat = project.join(".prouse/keep");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&other_cat)
+        .unwrap();
+    let fake = other_cat.join("not-a-draft");
+    fs::create_dir(&fake).unwrap();
+    fs::write(fake.join("notes.txt"), "keep").unwrap();
+    assert!(prouse::workspace::delete_draft(&fake, None).is_err());
+    assert!(fake.join("notes.txt").is_file());
+
+    store.forget(&sid, true).unwrap();
+    assert!(store.workspace_of(&sid).is_none());
+}

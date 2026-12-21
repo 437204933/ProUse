@@ -66,15 +66,16 @@ with tempfile.TemporaryDirectory(prefix="dmg-", dir=dist) as tmp:
         ["hdiutil", "create", "-quiet", "-volname", "ProUse", "-srcfolder", str(staged), "-fs", "HFS+", "-format", "UDRW", str(draft)],
         check=True,
     )
-    attached = subprocess.check_output(["hdiutil", "attach", "-readwrite", "-noverify", "-noautoopen", "-plist", str(draft)])
-    mount = next(e["mount-point"] for e in plistlib.loads(attached)["system-entities"] if "mount-point" in e)
-    try:
-        subprocess.run(["osascript", "-e", layout, mount], check=True)
-        if not (Path(mount) / ".DS_Store").is_file():
-            raise SystemExit("Finder did not save the window layout")
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(Path(mount) / app.name)], check=True)
-    finally:
-        subprocess.run(["hdiutil", "detach", "-quiet", mount], check=True)
+    if os.environ.get("PROUSE_DMG_HEADLESS") != "1":
+        attached = subprocess.check_output(["hdiutil", "attach", "-readwrite", "-noverify", "-noautoopen", "-plist", str(draft)])
+        mount = next(e["mount-point"] for e in plistlib.loads(attached)["system-entities"] if "mount-point" in e)
+        try:
+            subprocess.run(["osascript", "-e", layout, mount], check=True)
+            if not (Path(mount) / ".DS_Store").is_file():
+                raise SystemExit("Finder did not save the window layout")
+            subprocess.run(["codesign", "--verify", "--deep", "--strict", str(Path(mount) / app.name)], check=True)
+        finally:
+            subprocess.run(["hdiutil", "detach", "-quiet", mount], check=True)
     image = Path(tmp) / target.name
     subprocess.run(["hdiutil", "convert", "-quiet", str(draft), "-format", "UDZO", "-o", str(image)], check=True)
     subprocess.run(["hdiutil", "verify", "-quiet", str(image)], check=True)

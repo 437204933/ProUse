@@ -16,6 +16,7 @@ pub(super) struct Explorer {
     current: Option<String>,
     current_dir: bool,
     reveal: Option<String>,
+    pub(super) hovered_dir: Option<String>,
     pub(super) finding: bool,
     pub(super) checkpoint: Option<(String, Focus)>,
 }
@@ -564,6 +565,35 @@ impl Reader {
         let name = compact_name(&name, (budget / 7.55).floor().max(5.) as usize);
         let entry = node.clone();
         let path = node.path.clone();
+        let is_dir = node.folder.is_some();
+        let hovered_dir = is_dir && self.explorer.hovered_dir.as_deref() == Some(path.as_str());
+        let folder_unread = if hovered_dir && !self.book().ephemeral {
+            let prefix = format!("{path}/");
+            let read = &self.session().read_file_ids;
+            let ids: Vec<String> = self
+                .visible_ids()
+                .into_iter()
+                .filter(|id| {
+                    self.snap()
+                        .file(id)
+                        .is_some_and(|f| f.path().starts_with(&prefix))
+                })
+                .collect();
+            (!ids.is_empty() && ids.iter().any(|id| !read.contains(id))).then_some(ids)
+        } else {
+            None
+        };
+        let hover_path = path.clone();
+        let hover_fg = if p.dark {
+            color(0xece5fa)
+        } else {
+            p.accent
+        };
+        let hover_bg = if p.dark {
+            color(0x2f2568)
+        } else {
+            p.accent_bg
+        };
         row()
             .id(("leaf", i))
             .h(px(26.))
@@ -574,6 +604,19 @@ impl Reader {
             .pr(px(9.))
             .when(selected, |el| el.bg(active))
             .when(!selected, |el| el.hover(move |s| s.bg(hover)))
+            .when(is_dir, |el| {
+                el.on_hover(cx.listener(move |v, over: &bool, _, cx| {
+                    if *over {
+                        if v.explorer.hovered_dir.as_deref() != Some(hover_path.as_str()) {
+                            v.explorer.hovered_dir = Some(hover_path.clone());
+                            cx.notify();
+                        }
+                    } else if v.explorer.hovered_dir.as_deref() == Some(hover_path.as_str()) {
+                        v.explorer.hovered_dir = None;
+                        cx.notify();
+                    }
+                }))
+            })
             .when_some(node.folder, |el, open| {
                 el.child(glyph(if open { Glyph::Down } else { Glyph::Right }, ink))
             })
@@ -586,6 +629,30 @@ impl Reader {
                     .min_w_0()
                     .truncate(),
             )
+            .when_some(folder_unread, |el, ids| {
+                el.child(
+                    row()
+                        .id(("dir-read", i))
+                        .flex_none()
+                        .h(px(18.))
+                        .px(px(6.))
+                        .ml(px(4.))
+                        .rounded(px(4.))
+                        .bg(hover_bg)
+                        .hover(move |s| s.bg(p.accent.opacity(0.32)))
+                        .cursor_pointer()
+                        .child(label("全部已读", hover_fg, 10.5).whitespace_nowrap())
+                        .tooltip(|w, cx| {
+                            Tooltip::new("将该文件夹内未读文件全部标为已读（需确认）").build(w, cx)
+                        })
+                        .on_click(cx.listener(move |v, _: &ClickEvent, w, cx| {
+                            cx.stop_propagation();
+                            v.focus.focus(w);
+                            v.dialog(Dialog::Mark(ids.clone()));
+                            cx.notify();
+                        })),
+                )
+            })
             .when_some(node.id.as_ref(), |el, id| {
                 let status = if read { Mark::All } else { Mark::None };
                 let id = id.clone();

@@ -244,7 +244,7 @@ pub(super) async fn exercise(ui: &Ui) {
     ui.overview();
     ui.import(".build/packages/edge").await;
     ui.read(|v, _| assert_eq!(v.scope().documents, 1));
-    ui.tap("features-only");
+    ui.toggle_scope();
     ui.confirm();
     ui.file("m-edge", &ui.get("icon.bin"), None).await;
     ui.capture("binary");
@@ -274,6 +274,14 @@ pub(super) async fn exercise(ui: &Ui) {
 }
 
 impl Ui {
+    fn toggle_scope(&self) {
+        self.act(|v, _, _| v.dialog(Dialog::Settings(Section::General)));
+        self.draw();
+        self.capture("settings-scope");
+        self.tap("features-only");
+        self.tap("dismiss");
+        self.read(|v, _| assert!(v.dialog.is_none(), "dismiss did not close Settings!"));
+    }
     fn tap(&self, id: impl Into<ElementId>) {
         let id = id.into();
         let p = self.frame(|w, _| {
@@ -349,15 +357,15 @@ impl Ui {
         self.tap(("item", 0usize));
         self.tap(("pick-group", 0usize));
         self.read(|v, _| assert!(!v.chosen.is_empty() && !v.merge_groups.is_empty()));
-        self.tap("features-only");
+        self.toggle_scope();
         self.read(|v, _| {
             assert!(v.chosen.is_empty() && v.merge_groups.is_empty());
             assert_eq!(v.session().key(), "m-input");
             assert_eq!(v.session().draft, original);
         });
-        self.tap("features-only");
+        self.toggle_scope();
         self.read(|v, _| assert_eq!(v.session().key(), "m-checks"));
-        self.tap("features-only");
+        self.toggle_scope();
         self.tap("confirm");
         self.overview();
         self.read(|v, _| assert_eq!(v.session().confirmed.as_ref(), Some(&original)));
@@ -456,11 +464,11 @@ impl Ui {
         self.file(FLAT, &timer, None).await;
         self.key("end");
         let end = self.code(|c| c.top());
-        self.tap("features-only");
+        self.toggle_scope();
         assert_eq!(self.code(|c| c.top()), end);
         self.file(FLAT, &test, None).await;
         self.tap("read");
-        self.tap("features-only");
+        self.toggle_scope();
         self.overview();
         self.menu("undo");
         // The toolbar action is disabled for an operation outside the active scope.
@@ -480,7 +488,7 @@ impl Ui {
                 (2, 3)
             );
         });
-        self.tap("features-only");
+        self.toggle_scope();
         self.read(|v, _| {
             assert_eq!(
                 v.scope()
@@ -495,7 +503,7 @@ impl Ui {
             v.ignored_files
         });
         self.draw();
-        self.tap("features-only");
+        self.toggle_scope();
         release.send(()).await.unwrap();
         self.until(|v| v.ignored_files > stale).await;
         self.overview();
@@ -503,7 +511,7 @@ impl Ui {
         self.menu("edit-plan");
         self.read(|v, _| assert!(v.scope().active() && v.session().mode == Mode::Draft));
         self.tap("cancel-edit");
-        self.tap("features-only");
+        self.toggle_scope();
         self.tap("library");
         self.import(".build/packages/scope").await;
         self.read(|v, _| {
@@ -516,7 +524,7 @@ impl Ui {
         self.tap("show-all");
         self.read(|v, _| assert_eq!(v.session().key(), "m-checks"));
         self.tap("flat");
-        self.tap("features-only");
+        self.toggle_scope();
         self.overview();
         self.capture("scope-empty-flat");
         self.read(|v, _| assert!(v.visible_ids().is_empty()));
@@ -874,6 +882,26 @@ impl Ui {
         self.tap("confirm");
         self.read(|v, _| assert_eq!(v.visible_ids().len(), 6));
         self.capture("feature-overview");
+        // Verify setting a category shows the top-bar category switcher and lists plans in that category.
+        let active_sid = self.read(|v, _| v.snap().manifest.snapshot_id.clone());
+        self.act(|v, _, cx| {
+            v.apply_category(&active_sid, Some("搜索迭代"), cx).unwrap();
+        });
+        self.draw();
+        self.tap("category-switch");
+        self.read(|v, _| {
+            assert!(matches!(
+                &v.dialog,
+                Some(Dialog::CategorySwitch { category, items })
+                    if category == "搜索迭代" && !items.is_empty() && items.iter().any(|i| i.current)
+            ));
+        });
+        self.capture("category-switch");
+        self.tap("dismiss");
+        self.act(|v, _, cx| {
+            v.apply_category(&active_sid, None, cx).unwrap();
+        });
+        self.draw();
         for (id, shift) in [("right-sash", -41.), ("left-sash", 26.)] {
             let initial = self.rect(id).center();
             self.move_sidebar(id, shift);
@@ -900,6 +928,30 @@ impl Ui {
             )
         });
         self.capture("selected-folder");
+        // Hovering a folder reveals "全部已读"; clicking it opens confirmation without collapsing, and confirming marks & collapses.
+        let dir_idx = self.leaf("src/search/results");
+        let dir_center = self.rect(("leaf", dir_idx)).center();
+        self.move_mouse(dir_center, false, false);
+        self.draw();
+        self.capture("folder-hover");
+        self.tap(("dir-read", dir_idx));
+        self.read(|v, _| assert!(matches!(v.dialog, Some(Dialog::Mark(ref ids)) if ids.len() == 4)));
+        self.capture("folder-mark-confirm");
+        self.tap("proceed");
+        self.read(|v, _| {
+            assert!(v.dialog.is_none());
+            assert_eq!(v.session().read_file_ids.len(), 4);
+        });
+        self.act(|v, _, cx| {
+            v.undo(false, cx);
+            v.message.clear();
+            v.explorer.invalidate();
+            v.explorer.expand_check();
+            v.explorer.hovered_dir = None;
+            v.persist(cx);
+        });
+        self.draw();
+        self.read(|v, _| assert!(v.session().read_file_ids.is_empty()));
         self.tap(("check", 1usize));
         self.until(|v| matches!(v.pane, Pane::Code(_))).await;
         self.read(|v, _| assert_eq!(v.visible_ids().len(), 2));
@@ -958,9 +1010,8 @@ impl Ui {
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some("formatName".into())
             );
-            assert_eq!(v.message, "已复制：formatName");
+            assert!(v.message.is_empty());
         });
-        self.tap("dismiss");
         self.capture("select-highlight");
         self.press(pos, false, 2, false);
         self.press(pos, false, 2, true);
@@ -972,28 +1023,27 @@ impl Ui {
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some("formatName".into())
             );
-            assert_eq!(v.message, "已复制：formatName");
+            assert!(v.message.is_empty());
         });
-        self.tap("dismiss");
-        // Command+F inside code opens the find bar prefilled with the selected word.
+        // Command+F opens a floating find overlay without shifting code rows.
         self.key("cmd-f");
         self.read(|v, _| assert!(v.in_find_open));
+        assert_eq!(point_for(1, 1, 86.), pos);
         assert_eq!(self.code(|c| c.find_status()), (1, 4));
         self.capture("in-find");
-        // Clicking back into code from the focused find input must restore focus so Cmd+C copies the selected word.
-        let pos_find = point_for(1, 1, 86.);
+        // Clicking back into code (below the floating overlay) restores focus so Cmd+C copies the newly clicked word.
+        let pos_below = point_for(1, 7, 86.);
         self.act(|_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
-        self.press(pos_find, false, 1, false);
-        self.press(pos_find, false, 1, true);
+        self.press(pos_below, false, 1, false);
+        self.press(pos_below, false, 1, true);
         self.key("cmd-c");
         self.read(|v, cx| {
             assert_eq!(
                 cx.read_from_clipboard().and_then(|item| item.text()),
-                Some("formatName".into())
+                Some("recent".into())
             );
-            assert_eq!(v.message, "已复制：formatName");
+            assert!(v.message.is_empty());
         });
-        self.tap("dismiss");
         // Re-focus find bar to verify find controls and Esc closing still work.
         self.key("cmd-f");
         self.tap("find-next");
@@ -1046,9 +1096,14 @@ impl Ui {
             );
         });
         self.tap("copy-source-path");
-        self.read(|v, _| assert_eq!(v.message, "已复制路径与行号"));
+        self.read(|v, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("src/shared/format.ts:2".into())
+            );
+            assert!(v.message.is_empty());
+        });
         self.capture("jump");
-        self.tap("dismiss");
         // Command palette (⌘⇧P) opens, filters, navigates, executes actions, and closes cleanly.
         self.key("cmd-shift-p");
         self.read(|v, _| assert!(v.palette_open));
@@ -1071,8 +1126,14 @@ impl Ui {
                 .update(cx, |s, cx| s.set_value("终端重开", w, cx))
         });
         self.key("enter");
-        self.read(|v, _| assert!(!v.palette_open && v.message.contains("prouse")));
-        self.tap("dismiss");
+        self.read(|v, cx| {
+            assert!(!v.palette_open && v.message.is_empty());
+            assert!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .is_some_and(|text| text.contains("prouse"))
+            );
+        });
         let pos = point_for(0, 2, 92.);
         self.move_mouse(pos, true, false);
         self.press(pos, true, 1, false);
@@ -1189,8 +1250,37 @@ impl Ui {
             assert_eq!(v.session().mode, Mode::Modules);
             assert_eq!(v.session().workspace.as_ref(), Some(&path));
         });
+        // Verify deleting a plan from the More menu discovers the linked .prouse draft,
+        // supports toggling draft deletion, and safely returns home without re-saving.
+        let deleted_sid = self.read(|v, _| v.snap().manifest.snapshot_id.clone());
+        self.tap("more");
+        self.tap("delete-plan");
+        self.until(|v| {
+            matches!(
+                &v.dialog,
+                Some(Dialog::Forget(t))
+                    if t.snapshot_id.as_deref() == Some(deleted_sid.as_str())
+                        && t.draft_path.is_some()
+                        && !t.remove_draft
+            )
+        })
+        .await;
+        self.capture("delete-plan");
+        self.tap("toggle-delete-draft");
+        self.read(|v, _| {
+            assert!(matches!(&v.dialog, Some(Dialog::Forget(t)) if t.remove_draft))
+        });
+        self.tap("toggle-delete-draft");
+        self.tap("delete-copy");
+        self.read(|v, _| {
+            assert!(v.book.is_none());
+            assert!(v.dialog.is_none());
+            assert!(!v.recent.iter().any(|r| r.snapshot_id == deleted_sid));
+            assert!(!v.categories.contains_key(&deleted_sid));
+        });
+        assert!(path.join(".prouse").is_dir());
         println!(
-            "Workspace discovery, feature and checkpoint trees, divider drag, hover + jump on both sides, search, mark, persistence passed"
+            "Workspace discovery, feature and checkpoint trees, divider drag, hover + jump on both sides, search, mark, delete, persistence passed"
         );
     }
 }

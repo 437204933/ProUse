@@ -525,13 +525,41 @@ def compact(manifest, content, root, observed):
     return encode(wire), basis
 
 
-def workspace_source(path):
+def valid_category(name):
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and name.strip() == name
+        and len(name) <= 48
+        and not name.startswith(".")
+        and name != "blobs"
+        and valid_path(name)
+        and "/" not in name
+        and all(c.isprintable() and c not in "\r\n" for c in name)
+    )
+
+
+def prouse_location(path):
+    """Return (root, container, category_dir) for .prouse/<draft> or .prouse/<category>/<draft>."""
     package = boundary(path)
-    container = package.parent
-    root = container.parent
-    require(container.name == ".prouse" and not package.name.startswith(".")
-            and all(p.casefold() != ".prouse" for p in root.parts),
-            "Open a path draft in its original .prouse/<draft> folder")
+    require(valid_path(package.name) and not package.name.startswith("."),
+            "Choose a visible draft name")
+    parent = package.parent
+    if parent.name == ".prouse":
+        root = parent.parent
+        require(all(p.casefold() != ".prouse" for p in root.parts),
+                "Open a path draft in its original .prouse/<draft> folder")
+        return root, parent, None
+    grand = parent.parent
+    require(grand.name == ".prouse" and valid_category(parent.name)
+            and not os.path.lexists(parent / "manifest.json")
+            and all(p.casefold() != ".prouse" for p in grand.parent.parts),
+            "Use .prouse/<draft> or .prouse/<category>/<draft> directly below the workspace")
+    return grand.parent, grand, parent
+
+
+def workspace_source(path):
+    root, _, _ = prouse_location(path)
     check_project(root)
     return PrivateDirectory(root)
 
@@ -701,10 +729,8 @@ def check_project(root):
 
 def workspace_output(destination):
     """Only the host-chosen output path can opt in. Never read a root from a manifest."""
-    container = destination.parent
-    check_project(container.parent)
-    require(valid_path(destination.name) and not destination.name.startswith("."),
-            "Choose a visible draft name")
+    root, container, cat_dir = prouse_location(destination)
+    check_project(root)
     container.mkdir(mode=0o700, exist_ok=True)
     folder = PrivateDirectory(container)
     require(folder.identity.st_uid == os.getuid() and not folder.identity.st_mode & 0o077,
@@ -716,6 +742,12 @@ def workspace_output(destination):
             out.write(b"*\n")
     require(folder.read(".gitignore") in (b"*", b"*\n", b"*\r\n"),
             "Unexpected .prouse/.gitignore. Use a new private output outside this workspace")
+    if cat_dir is not None:
+        cat_dir.mkdir(mode=0o700, exist_ok=True)
+        cat_folder = PrivateDirectory(cat_dir)
+        require(cat_folder.identity.st_uid == os.getuid() and not cat_folder.identity.st_mode & 0o077,
+                "Use a private category directory (0700) inside .prouse")
+    return root
 
 
 def revision_check(checked, previous):
@@ -767,11 +799,12 @@ def publish(header, files, plan, content, destination, *, previous=None, observe
     revision_check(checked, previous)
     workspace_depth = sum(p.casefold() == ".prouse" for p in destination.parts)
     basis = None
+    ws_root = None
     if workspace_depth:
-        require(workspace_depth == 1 and destination.parent.name == ".prouse",
-                "Use .prouse/<draft-name> directly below the workspace")
-        workspace_output(destination)
-        compacted = compact(checked, content, destination.parent.parent, observed)
+        require(workspace_depth == 1,
+                "Use .prouse/<draft-name> or .prouse/<category>/<draft-name> directly below the workspace")
+        ws_root = workspace_output(destination)
+        compacted = compact(checked, content, ws_root, observed)
         if compacted is not None:
             encoded, basis = compacted
         require(len(encoded) <= MAX_MANIFEST, "Workspace manifest too large")
@@ -793,7 +826,7 @@ def publish(header, files, plan, content, destination, *, previous=None, observe
             # Never publish stale hints when the working tree changed during grouping.
             raw = saved.read("manifest.json", limit=MAX_MANIFEST)
             require(raw == encoded, "Manifest changed while writing")
-            restored, chunks = expand(saved, json.loads(raw), verifying=PrivateDirectory(destination.parent.parent),
+            restored, chunks = expand(saved, json.loads(raw), verifying=PrivateDirectory(ws_root),
                                       expected=content)
             require(checked == restored and chunks.keys() == content.keys(), "Workspace handoff changed")
         else:
@@ -890,7 +923,7 @@ def revise(path, plan_path, destination):
     content = {}
     if type(base.get("schemaVersion")) is int and base["schemaVersion"] == 2:
         base, content = expand(source, base)
-    elif path.parent.parent.name == ".prouse" and not os.path.lexists(path.parent / "blobs"):
+    elif sum(p.casefold() == ".prouse" for p in path.parent.parts) == 1 and not os.path.lexists(path.parent / "blobs"):
         original, content = unpack(path.parent, complete=False)
         require(base.get("snapshotId") == original["snapshotId"], "Draft belongs to another snapshot")
     plan = json.loads(PrivateDirectory(plan_path.parent).read(plan_path.name, limit=MAX_MANIFEST))

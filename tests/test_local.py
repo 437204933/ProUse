@@ -672,6 +672,35 @@ class LocalGit(unittest.TestCase):
         self.assertEqual(pack.check(self.out), m)
         self.assertIn(b"new\n", (self.out / "basis.bin").read_bytes())
 
+    def test_category_folder_local_changes_and_remote_diff(self):
+        # 1. Remote diff into a category subfolder .prouse/<category>/<draft>
+        self.git("update-ref", "refs/remotes/origin/main", self.a)
+        self.git("branch", "-M", "main")
+        cat_remote = self.repo / ".prouse" / "搜索模块" / "remote-diff"
+        cmd_remote = [sys.executable, "-B", str(SCRIPTS / "workspace.py"),
+                      self.input, cat_remote, "--remote-diff"]
+        res_remote = subprocess.run(cmd_remote, capture_output=True, text=True)
+        self.assertEqual(res_remote.returncode, 0, res_remote.stderr)
+        summary_remote = json.loads(res_remote.stdout)
+        self.assertEqual(summary_remote["category"], "搜索模块")
+        self.assertEqual(summary_remote["files"], 4)
+        self.assertEqual(pack.check(cat_remote)["snapshotId"], summary_remote["snapshotId"])
+
+        # 2. Auto-detected uncommitted local changes (modify + delete + untracked) into the same category
+        self.live.write_bytes(b"working-tree edit\n")
+        (self.repo / "src" / "extra.ts").unlink()
+        (self.repo / "src" / "fresh.ts").write_bytes(b"export const fresh = 1;\n")
+        cat_local = self.repo / ".prouse" / "搜索模块" / "local-edits"
+        cmd_local = [sys.executable, "-B", str(SCRIPTS / "workspace.py"),
+                     self.input, cat_local, "--local-changes"]
+        res_local = subprocess.run(cmd_local, capture_output=True, text=True)
+        self.assertEqual(res_local.returncode, 0, res_local.stderr)
+        summary_local = json.loads(res_local.stdout)
+        self.assertEqual(summary_local["category"], "搜索模块")
+        self.assertEqual(summary_local["files"], 3)
+        checked = pack.check(cat_local)
+        self.assertEqual({f["kind"] for f in checked["files"]}, {"modified", "deleted", "added"})
+
 
 if __name__ == "__main__":
     unittest.main()

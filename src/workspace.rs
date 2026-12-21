@@ -19,8 +19,10 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct Draft {
     pub path: PathBuf,
+    pub snapshot_id: String,
     pub title: String,
     pub version: String,
+    pub category: Option<String>,
     pub modified: SystemTime,
 }
 #[derive(Debug, Clone)]
@@ -84,6 +86,18 @@ pub(crate) fn check_container_name(root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn valid_category_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed == name
+        && !name.starts_with('.')
+        && name != "blobs"
+        && name.chars().count() <= 48
+        && relative(name)
+        && !name.contains('/')
+        && crate::model::printable_line(name)
+}
+
 pub(crate) fn container_root(container: &Path) -> Result<PathBuf> {
     ensure!(
         container.file_name().is_some_and(|s| s == ".prouse"),
@@ -93,6 +107,121 @@ pub(crate) fn container_root(container: &Path) -> Result<PathBuf> {
     let root = project(container.parent().context("缺少工作区")?)?;
     check_container_name(&root)?;
     Ok(root)
+}
+
+/// Validate `<root>/.prouse/<draft>` or `<root>/.prouse/<category>/<draft>` and return `(root, category)`.
+pub fn package_location(package: &Path) -> Result<(PathBuf, Option<String>)> {
+    let draft_name = package
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.starts_with('.') && relative(n) && !n.contains('/'))
+        .context("请在原项目的 .prouse 目录中打开轻量草稿")?;
+    let _ = draft_name;
+    let parent = package.parent().context("缺少工作区目录")?;
+    if parent.file_name().is_some_and(|n| n == ".prouse") {
+        return Ok((container_root(parent)?, None));
+    }
+    let cat_name = parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| valid_category_name(s))
+        .context("请在原项目的 .prouse 目录中打开轻量草稿")?;
+    let grand = parent.parent().context("缺少工作区目录")?;
+    ensure!(
+        grand.file_name().is_some_and(|n| n == ".prouse") && !parent.join("manifest.json").is_file(),
+        "请在原项目的 .prouse 目录中打开轻量草稿"
+    );
+    checked_dir(parent)?;
+    Ok((container_root(grand)?, Some(cat_name.to_owned())))
+}
+
+/// Format a validated workspace draft path as `.prouse/<draft>` or `.prouse/<category>/<draft>`.
+pub fn draft_label(package: &Path) -> String {
+    let abs = std::path::absolute(package).unwrap_or_else(|_| package.to_owned());
+    let name = abs.file_name().unwrap_or_default().to_string_lossy();
+    match package_location(&abs) {
+        Ok((_, Some(cat))) => format!(".prouse/{cat}/{name}"),
+        Ok((_, None)) => format!(".prouse/{name}"),
+        Err(_) => name.into_owned(),
+    }
+}
+
+/// Locate a validated `.prouse/` draft directory inside `workspace` matching `snapshot_id`.
+pub fn find_draft(workspace: &Path, snapshot_id: &str) -> Option<PathBuf> {
+    if !snapshot_key(snapshot_id) {
+        return None;
+    }
+    drafts(workspace)
+        .ok()?
+        .entries
+        .into_iter()
+        .find(|d| d.snapshot_id == snapshot_id && package_location(&d.path).is_ok())
+        .map(|d| d.path)
+}
+
+/// Safely delete a validated `.prouse/<draft>` or `.prouse/<category>/<draft>` directory.
+/// Never removes `.prouse/`, business source files, or non-empty category directories.
+pub fn delete_draft(package: &Path, expected_id: Option<&str>) -> Result<()> {
+    ensure!(
+        !package
+            .components()
+            .any(|p| p == std::path::Component::ParentDir),
+        "请直接选择工作区草稿，路径不能包含 .."
+    );
+    let target = std::path::absolute(package)?;
+    let (_, category) = package_location(&target)?;
+    let (h, _) = read_header(&target).context("未识别到有效的 ProUse 草稿，已取消删除")?;
+    if let Some(id) = expected_id {
+        ensure!(
+            h.snapshot_id == id,
+            "工作区草稿标识与所选方案不一致，已取消删除"
+        );
+    }
+    fs::remove_dir_all(&target).context("删除工作区草稿失败，请检查目录权限")?;
+    if category.is_some()
+        && let Some(cat_dir) = target.parent()
+    {
+        // Only succeeds when the category directory is now completely empty.
+        let _ = fs::remove_dir(cat_dir);
+    }
+    Ok(())
+}
+
+pub fn inferred_category(path: &Path) -> Option<String> {
+    let abs = std::path::absolute(path).ok()?;
+    let dir = if abs.file_name().is_some_and(|n| n == "manifest.json") && !abs.is_dir() {
+        abs.parent()?
+    } else {
+        abs.as_path()
+    };
+    package_location(dir).ok().and_then(|(_, cat)| cat)
+}
+
+fn is_category_subdir(dir: &Path) -> Result<bool> {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+    if !valid_category_name(name)
+        || dir.join("manifest.json").is_file()
+        || dir.join("blobs").exists()
+        || dir.join("basis.bin").exists()
+    {
+        return Ok(false);
+    }
+    checked_dir(dir)?;
+    let mut has_child_dir = false;
+    for entry in fs::read_dir(dir)? {
+        let item = entry?;
+        if item.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if item.file_type()?.is_dir() {
+            has_child_dir = true;
+        } else {
+            return Ok(false);
+        }
+    }
+    Ok(has_child_dir)
 }
 
 fn read_header(package: &Path) -> Result<(Header, SystemTime)> {
@@ -109,25 +238,21 @@ fn read_header(package: &Path) -> Result<(Header, SystemTime)> {
     Ok((header, metadata.modified()?))
 }
 
-fn header(package: &Path) -> Result<Draft> {
+fn header(package: &Path, category: Option<String>) -> Result<Draft> {
     let (h, modified) = read_header(package)?;
     match h.schema_version {
         1 => checked_dir(&package.join("blobs"))?,
         2 => {
-            ensure!(
-                package
-                    .parent()
-                    .and_then(Path::file_name)
-                    .is_some_and(|n| n == ".prouse"),
-                "工作区草稿路径无效"
-            );
+            package_location(package).context("工作区草稿路径无效")?;
         }
         _ => anyhow::bail!("不支持此草稿格式"),
     }
     Ok(Draft {
         path: package.to_owned(),
+        snapshot_id: h.snapshot_id,
         title: h.title,
         version: h.after_label,
+        category,
         modified,
     })
 }
@@ -141,7 +266,7 @@ pub fn drafts(path: &Path) -> Result<Drafts> {
     if fs::symlink_metadata(&container).is_ok() {
         checked_dir(&container).context("请使用工作区内的普通 .prouse 目录")?;
         if container.join("manifest.json").is_file() {
-            match header(&container) {
+            match header(&container, None) {
                 Ok(d) => entries.push(d),
                 Err(_) => invalid += 1,
             }
@@ -158,9 +283,27 @@ pub fn drafts(path: &Path) -> Result<Drafts> {
             if !item.file_type()?.is_dir() {
                 continue;
             }
-            match header(&item.path()) {
-                Ok(d) => entries.push(d),
-                Err(_) => invalid += 1,
+            let sub_path = item.path();
+            if is_category_subdir(&sub_path).unwrap_or(false) {
+                let cat = item.file_name().to_string_lossy().into_owned();
+                for child in fs::read_dir(&sub_path)? {
+                    let child = child?;
+                    if child.file_name().to_string_lossy().starts_with('.') {
+                        continue;
+                    }
+                    if !child.file_type()?.is_dir() {
+                        continue;
+                    }
+                    match header(&child.path(), Some(cat.clone())) {
+                        Ok(d) => entries.push(d),
+                        Err(_) => invalid += 1,
+                    }
+                }
+            } else {
+                match header(&sub_path, None) {
+                    Ok(d) => entries.push(d),
+                    Err(_) => invalid += 1,
+                }
             }
         }
     }
@@ -192,10 +335,43 @@ pub fn discover(path: &Path) -> Result<Start> {
     if is_container(&dir) && path != dir {
         return Ok(Start::Package(path, Some(container_root(&dir)?)));
     }
+    if path == dir
+        && let Some(container) = dir.parent().filter(|p| is_container(p))
+        && is_category_subdir(&dir).unwrap_or(false)
+    {
+        let root = container_root(container)?;
+        let cat = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let mut entries = Vec::new();
+        let mut invalid = 0;
+        for child in fs::read_dir(&dir)? {
+            let child = child?;
+            if child.file_name().to_string_lossy().starts_with('.') || !child.file_type()?.is_dir()
+            {
+                continue;
+            }
+            match header(&child.path(), Some(cat.clone())) {
+                Ok(d) => entries.push(d),
+                Err(_) => invalid += 1,
+            }
+        }
+        entries.sort_by(|a, b| b.modified.cmp(&a.modified).then(a.title.cmp(&b.title)));
+        if entries.len() == 1 && invalid == 0 {
+            return Ok(Start::Package(entries.remove(0).path, Some(root)));
+        }
+        return Ok(Start::Workspace(Drafts {
+            root,
+            entries,
+            invalid,
+        }));
+    }
     if is_container(&dir)
         || (path.is_dir() && dir.join(".prouse").symlink_metadata().is_ok())
         || (path.is_dir()
-            && !dir.parent().is_some_and(is_container)
+            && !dir.ancestors().any(is_container)
             // Other projects also use manifest.json. Recognize a moved path draft or
             // incomplete portable package so the importer can report the real error.
             && !(dir.join("manifest.json").is_file()
@@ -215,8 +391,8 @@ pub fn discover(path: &Path) -> Result<Start> {
         }
         return Ok(Start::Workspace(found));
     }
-    let root = if let Some(parent) = dir.parent().filter(|p| is_container(p)) {
-        Some(container_root(parent)?)
+    let root = if dir.ancestors().any(is_container) {
+        Some(package_location(&dir)?.0)
     } else {
         None
     };

@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-14
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check whether release already exists
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c '
+          import pathlib, re
+          text = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r"^version\s*=\s*\"([0-9]+\.[0-9]+\.[0-9]+)\"", text, re.M)
+          assert m, "Cannot find version in Cargo.toml"
+          print(m.group(1))
+          ')
+          tag="v${version}"
+          echo "value=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release ${tag} not found; preparing to publish."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust toolchain
+        if: steps.version.outputs.skip == 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        if: steps.version.outputs.skip == 'false'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            skills/prouse/scripts/syntax
+
+      - name: Verify Rust tests
+        if: steps.version.outputs.skip == 'false'
+        run: |
+          cargo fetch --locked
+          cargo test --workspace --locked --offline
+
+      - name: Verify Python skill tests
+        if: steps.version.outputs.skip == 'false'
+        run: |
+          cargo fetch --locked --manifest-path skills/prouse/scripts/syntax/Cargo.toml
+          skills/prouse/scripts/build_syntax.sh "$RUNNER_TEMP/prouse-python"
+          "$RUNNER_TEMP/prouse-python/bin/python3" -B -s -m unittest discover -s tests
+
+      - name: Bundle app, DMG, and ZIP
+        if: steps.version.outputs.skip == 'false'
+        run: |
+          version="${{ steps.version.outputs.value }}"
+          python3 -B tools/bundle.py
+          PROUSE_DMG_HEADLESS=1 python3 -B tools/dmg.py
+          ditto -c -k --sequesterRsrc --keepParent dist/ProUse.app "dist/ProUse-${version}-macOS-arm64.zip"
+          codesign --verify --deep --strict dist/ProUse.app
+          file dist/ProUse.app/Contents/MacOS/prouse
+          held=$(plutil -extract CFBundleShortVersionString raw -o - dist/ProUse.app/Contents/Info.plist)
+          test "$held" = "$version"
+
+      - name: Sign checksums and verify against embedded public key
+        if: steps.version.outputs.skip == 'false'
+        env:
+          PROUSE_UPDATE_SIGNING_KEY_PEM: ${{ secrets.PROUSE_UPDATE_SIGNING_KEY }}
+        run: |
+          if [ -z "$PROUSE_UPDATE_SIGNING_KEY_PEM" ]; then
+            echo "Missing repository secret PROUSE_UPDATE_SIGNING_KEY." >&2
+            exit 1
+          fi
+          key_file="$RUNNER_TEMP/update-signing-key.pem"
+          (umask 077 && printf '%s\n' "$PROUSE_UPDATE_SIGNING_KEY_PEM" > "$key_file")
+          PROUSE_UPDATE_SIGNING_KEY="$key_file" tools/sign_update.sh dist
+          python3 - <<'PY'
+          import pathlib, re, subprocess, tempfile
+
+          src = pathlib.Path("src/update.rs").read_text(encoding="utf-8")
+          m = re.search(r"UPDATE_PUBLIC_KEY: \[u8; 32\] = \[(.*?)\];", src, re.S)
+          assert m, "Cannot find UPDATE_PUBLIC_KEY in src/update.rs"
+          raw_pub = bytes(int(x.strip(), 16) for x in m.group(1).split(",") if x.strip())
+          # RFC 8410 SubjectPublicKeyInfo prefix for raw 32-byte Ed25519 public key.
+          spki = bytes.fromhex("302a300506032b6570032100") + raw_pub
+          with tempfile.NamedTemporaryFile(suffix=".der") as pub:
+              pub.write(spki)
+              pub.flush()
+              subprocess.run(
+                  [
+                      "openssl", "pkeyutl", "-verify", "-rawin",
+                      "-pubin", "-keyform", "DER", "-inkey", pub.name,
+                      "-in", "dist/SHA256SUMS",
+                      "-sigfile", "dist/SHA256SUMS.sig",
+                  ],
+                  check=True,
+              )
+          print("Ed25519 signature verified against embedded UPDATE_PUBLIC_KEY.")
+          PY
+
+      - name: Clean up signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/update-signing-key.pem"
+
+      - name: Publish GitHub Release
+        if: steps.version.outputs.skip == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${{ steps.version.outputs.value }}"
+          tag="${{ steps.version.outputs.tag }}"
+          if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "ProUse ${version}"
+            git push origin "refs/tags/${tag}"
+          fi
+          gh release create "$tag" \
+            "dist/ProUse-${version}-macOS-arm64.dmg" \
+            "dist/ProUse-${version}-macOS-arm64.zip" \
+            "tools/prouse" \
+            "dist/SHA256SUMS" \
+            "dist/SHA256SUMS.sig" \
+            --title "ProUse ${version}" \
+            --generate-notes

@@ -10,6 +10,9 @@ pub(super) enum PaletteAction {
     OpenPicker,
     ImportExternal,
     Onboarding,
+    SwitchCategory,
+    EditCategory,
+    DeletePlan,
     BindWorkspace,
     BrowseWorkspace(PathBuf),
     RefreshWorkspace(PathBuf),
@@ -161,6 +164,34 @@ impl Reader {
         });
 
         if has_book {
+            if !ephemeral {
+                if let Some(cat) = self.current_category() {
+                    items.push(PaletteItem {
+                        label: format!("切换「{cat}」同类方案…"),
+                        detail: "在同一归类的不同版本或 Diff 方案间切换",
+                        shortcut: "",
+                        keywords: "category switch version cr qiehuan guilei fenlei",
+                        action: PaletteAction::SwitchCategory,
+                    });
+                }
+                items.push(PaletteItem {
+                    label: "设置当前方案归类…".into(),
+                    detail: "归入如资料库、修 Bug 等类别",
+                    shortcut: "",
+                    keywords: "category group tag guilei fenlei",
+                    action: PaletteAction::EditCategory,
+                });
+                items.push(PaletteItem {
+                    label: tr("删除当前方案…", "Delete Current Plan…").into(),
+                    detail: tr(
+                        "移除记录、删除本机副本或工作区草稿",
+                        "Remove entry, local copy, or workspace draft",
+                    ),
+                    shortcut: "",
+                    keywords: "delete remove forget plan shanchu yichu fangan",
+                    action: PaletteAction::DeletePlan,
+                });
+            }
             items.push(PaletteItem {
                 label: if ws.is_some() {
                     tr("切换关联工作区…", "Switch Bound Workspace…")
@@ -481,12 +512,22 @@ impl Reader {
                 let ws = self.book.as_ref().and_then(|b| b.session.workspace.as_deref());
                 let folder_only = self.book.as_ref().is_some_and(|b| b.ephemeral);
                 let cmd = cli_command(ws, folder_only);
-                cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
-                self.toast(trf!("已复制：{cmd}", "Copied: {cmd}"), cx);
+                cx.write_to_clipboard(ClipboardItem::new_string(cmd));
             }
             PaletteAction::OpenPicker => self.choose(cx),
             PaletteAction::ImportExternal => self.open_integrations(cx),
             PaletteAction::Onboarding => self.open_onboarding(),
+            PaletteAction::SwitchCategory => self.open_category_switcher(cx),
+            PaletteAction::EditCategory => {
+                if let Some(b) = &self.book
+                    && !b.ephemeral
+                {
+                    let sid = b.snapshot.manifest.snapshot_id.clone();
+                    let title = b.snapshot.manifest.title.clone();
+                    self.open_category_editor(sid, title, w, cx);
+                }
+            }
+            PaletteAction::DeletePlan => self.prompt_delete_current(cx),
             PaletteAction::BindWorkspace => self.bind_workspace(cx),
             PaletteAction::BrowseWorkspace(root) => self.open_folder(root, cx),
             PaletteAction::RefreshWorkspace(root) => self.set_workspace(Some(root), cx),
@@ -512,7 +553,6 @@ impl Reader {
             PaletteAction::CopyCurrentPath => {
                 if let Some(path) = self.current_copy_path() {
                     cx.write_to_clipboard(ClipboardItem::new_string(path));
-                    self.toast(tr("已复制当前文件路径", "Current file path copied"), cx);
                 }
             }
             PaletteAction::Undo => self.undo(false, cx),

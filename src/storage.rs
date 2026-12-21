@@ -81,6 +81,7 @@ fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 fn metadata_limit(path: &Path) -> u64 {
     match path.file_name().and_then(|name| name.to_str()) {
         Some("manifest.json" | "recent.json") => MAX_MANIFEST_BYTES as u64,
+        Some("categories.json") => 1024 * 1024,
         Some("session.json" | "draft.json") => 256 * 1024 * 1024,
         _ => 256, // Ownership or migration marker.
     }
@@ -413,9 +414,56 @@ impl Store {
         }
         Ok(())
     }
+    pub fn categories(&self) -> Result<BTreeMap<String, String>> {
+        if self.upgrade_source()?.is_some() {
+            return Ok(BTreeMap::new());
+        }
+        let path = self.root.join("categories.json");
+        if !present(&path)? {
+            return Ok(BTreeMap::new());
+        }
+        checked_dir(&self.root)?;
+        let map: BTreeMap<String, String> = read_json(&path)?;
+        Ok(map
+            .into_iter()
+            .filter(|(k, v)| snapshot_key(k) && crate::workspace::valid_category_name(v))
+            .collect())
+    }
+    pub fn set_category(&self, id: &str, category: Option<&str>) -> Result<()> {
+        ensure!(snapshot_key(id), "无效的快照 ID");
+        self.upgrade()
+            .context("导入旧版阅读记录失败，未更改旧副本")?;
+        private_dir(&self.root)?;
+        let mut map = self.categories().unwrap_or_default();
+        if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            ensure!(
+                crate::workspace::valid_category_name(cat),
+                "归类名称限 1～48 个可见字符，且不含 /、.. 或前导点"
+            );
+            map.insert(id.to_owned(), cat.to_owned());
+        } else {
+            map.remove(id);
+        }
+        atomic(
+            &self.root.join("categories.json"),
+            &serde_json::to_vec(&map)?,
+        )
+    }
     pub fn path(&self, id: &str) -> Result<PathBuf> {
         ensure!(snapshot_key(id), "无效的快照 ID");
         Ok(self.snapshots().join(id).join("manifest.json"))
+    }
+    /// Lightweight lookup of the workspace bound to a stored snapshot, if any.
+    pub fn workspace_of(&self, id: &str) -> Option<PathBuf> {
+        if !snapshot_key(id) {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct Bound {
+            workspace: Option<PathBuf>,
+        }
+        let session = self.snapshots().join(id).join("session.json");
+        read_json::<Bound>(&session).ok().and_then(|b| b.workspace)
     }
     fn remember(&self, m: &Manifest) -> Result<()> {
         let mut recent = self.recent()?;
@@ -476,7 +524,15 @@ impl Store {
         atomic(
             &self.root.join("recent.json"),
             &serde_json::to_vec(&recent)?,
-        )
+        )?;
+        let cats_path = self.root.join("categories.json");
+        if present(&cats_path)? {
+            let mut map = self.categories().unwrap_or_default();
+            if map.remove(id).is_some() {
+                atomic(&cats_path, &serde_json::to_vec(&map)?)?;
+            }
+        }
+        Ok(())
     }
 
     /// Validate every byte before exposing a snapshot. Repeated references are

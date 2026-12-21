@@ -1,13 +1,20 @@
 //! Opt-in updates. The release check and the installer download run only when
 //! the user asks for them. Nothing else in the app uses the network.
 use crate::{i18n::tr, trf};
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path, process::Command};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const PAGE: &str = "https://github.com/LvEunjung/ProUse/releases/latest";
 const RELEASES: &str = "https://github.com/LvEunjung/ProUse/releases";
 const APP: &str = "ProUse.app";
+// This key is public. The matching private key is kept outside the repository
+// and is used only by the release signing script.
+const UPDATE_PUBLIC_KEY: [u8; 32] = [
+    0xb1, 0x0f, 0x36, 0xb6, 0xef, 0x2e, 0x04, 0x23, 0x1e, 0xa1, 0x75, 0x8b, 0x9c, 0xc2, 0x32, 0x65,
+    0x39, 0x2b, 0x3a, 0x7e, 0xdd, 0x5a, 0x05, 0xa5, 0x42, 0x9d, 0x0f, 0x55, 0x49, 0x7d, 0xd0, 0x4c,
+];
 
 pub struct Release {
     pub version: String,
@@ -41,6 +48,15 @@ fn curl() -> Command {
 
 fn download(version: &str, name: &str) -> String {
     format!("{RELEASES}/download/v{version}/{name}")
+}
+
+fn download_to(path: &Path, url: String, max_filesize: &str) -> Result<()> {
+    run(curl()
+        .args(["--max-time", "600", "--max-filesize", max_filesize])
+        .arg("--output")
+        .arg(path)
+        .arg(url))?;
+    Ok(())
 }
 
 /// The version in a release page address. The address comes from the network,
@@ -105,6 +121,21 @@ fn listed<'a>(sums: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+fn verify_sums_signature(sums: &[u8], signature: &[u8]) -> Result<()> {
+    let key = VerifyingKey::from_bytes(&UPDATE_PUBLIC_KEY)
+        .context("invalid embedded update verification key")?;
+    let signature = Signature::from_slice(signature).context(tr(
+        "发布校验文件的签名格式无效",
+        "The release checksum signature has an invalid format",
+    ))?;
+    key.verify(sums, &signature).map_err(|_| {
+        anyhow::anyhow!(tr(
+            "发布校验文件的签名校验失败",
+            "The release checksum signature is invalid",
+        ))
+    })
+}
+
 // When the new app cannot take the place, the old one goes back.
 fn swap(app: &Path, fresh: &Path, old: &Path) -> Result<()> {
     fs::rename(app, old)?;
@@ -136,7 +167,8 @@ fn place(archive: &Path, version: &str, binary: &str, app: &Path, work: &Path) -
             .arg(archive)
             .arg(work))?;
     }
-    // shortcut: releases are ad-hoc signed, so this proves the app is intact, not who built it; pin the signer once releases carry a Developer ID or a signed SHA256SUMS.
+    // The ad-hoc bundle signature checks its internal structure. The signed
+    // SHA256SUMS checked before unpacking pins the release publisher.
     run(Command::new("/usr/bin/codesign")
         .args(["--verify", "--deep", "--strict"])
         .arg(&fresh))?;
@@ -164,12 +196,28 @@ fn fetch(release: &Release, exe: &Path, app: &Path, work: &Path) -> Result<()> {
         .and_then(|name| name.to_str())
         .context("exe")?;
     let archive = work.join(name);
-    run(curl()
-        .args(["--max-time", "600", "--max-filesize", "300000000"])
-        .arg("--output")
-        .arg(&archive)
-        .arg(download(&release.version, name)))?;
-    let sums = run(curl().arg(download(&release.version, "SHA256SUMS")))?;
+    download_to(&archive, download(&release.version, name), "300000000")?;
+    let sums_path = work.join("SHA256SUMS");
+    download_to(
+        &sums_path,
+        download(&release.version, "SHA256SUMS"),
+        "1000000",
+    )?;
+    let signature_path = work.join("SHA256SUMS.sig");
+    download_to(
+        &signature_path,
+        download(&release.version, "SHA256SUMS.sig"),
+        "1024",
+    )?;
+    let sums_bytes = fs::read(&sums_path)?;
+    verify_sums_signature(&sums_bytes, &fs::read(signature_path)?).context(tr(
+        "发布校验文件未通过内置公钥验证",
+        "The release checksum file failed verification with the embedded key",
+    ))?;
+    let sums = std::str::from_utf8(&sums_bytes).context(tr(
+        "发布校验文件不是有效文本",
+        "The release checksum file is not valid text",
+    ))?;
     ensure!(
         listed(&sums, name) == Some(crate::model::digest(&fs::read(&archive)?).as_str()),
         tr(
@@ -267,6 +315,21 @@ mod tests {
         assert_eq!(listed(sums, "ProUse-1.0.0-macOS-arm64.dmg"), Some("bb22"));
         assert_eq!(listed(sums, "ProUse-1.0.0-macOS-x86_64.dmg"), None);
         assert_eq!(listed("", "prouse"), None);
+    }
+
+    #[test]
+    fn signed_checksums_require_the_embedded_key() {
+        let sums = b"ProUse test SHA256SUMS\n";
+        let signature = [
+            0x3f, 0x0b, 0xb7, 0x9e, 0x48, 0xc6, 0x85, 0x03, 0xa5, 0x43, 0x70, 0x70, 0xa6, 0xc2,
+            0x4b, 0x00, 0x45, 0x25, 0x57, 0x50, 0x43, 0xfd, 0x00, 0x3d, 0xb2, 0x4f, 0xa4, 0x4b,
+            0x1d, 0x8e, 0x65, 0x3a, 0xb7, 0x48, 0x92, 0xeb, 0x82, 0x1c, 0x9a, 0x3a, 0x41, 0x21,
+            0x25, 0xdb, 0x63, 0xc6, 0x42, 0x7a, 0xa2, 0xaf, 0xa3, 0xbf, 0xba, 0xc7, 0x69, 0xf7,
+            0xcc, 0xa5, 0x84, 0x5c, 0xa6, 0x17, 0xbc, 0x0e,
+        ];
+        assert!(verify_sums_signature(sums, &signature).is_ok());
+        assert!(verify_sums_signature(b"tampered\n", &signature).is_err());
+        assert!(verify_sums_signature(sums, &signature[..63]).is_err());
     }
 
     fn plist_version(app: &Path) -> Result<String> {

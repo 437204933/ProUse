@@ -709,9 +709,8 @@ impl Reader {
                 .tooltip(move |w, cx| {
                     gpui_component::tooltip::Tooltip::new(path_hint.clone()).build(w, cx)
                 })
-                .on_click(cx.listener(move |v, _, _, cx| {
+                .on_click(cx.listener(move |_, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(paths.clone()));
-                    v.toast(tr("已复制完整相对路径", "Full relative path copied"), cx);
                 })),
             )
             .child(badge(f.status(), p.weak))
@@ -752,15 +751,19 @@ impl Reader {
                 p.weak,
                 14.,
             ))),
-            Pane::Code(entity) => panel
-                .when(self.in_find_open, |el| el.child(self.find_bar(entity, cx)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .capture_any_mouse_down(cx.listener(|v, _, w, _| v.focus.focus(w)))
-                        .child(entity.clone()),
-                ),
+            Pane::Code(entity) => panel.child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .size_full()
+                            .capture_any_mouse_down(cx.listener(|v, _, w, _| v.focus.focus(w)))
+                            .child(entity.clone()),
+                    )
+                    .when(self.in_find_open, |el| el.child(self.find_bar(entity, cx))),
+            ),
             Pane::Failed(err) => panel.child(
                 col()
                     .flex_1()

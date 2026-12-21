@@ -43,7 +43,7 @@ $prouse 把 [CR 链接或版本范围] 按需求整理成少量功能点，每�
 
 ## 先试一分钟
 
-从 [GitHub Releases](https://github.com/LvEunjung/ProUse/releases/latest) 下载 Apple Silicon 版 DMG，打开后把 `ProUse.app` 拖到「应用程序」再启动（0.6.1 及更早版本为 ZIP，解压后同样移入「应用程序」）。应用采用本机临时签名，未经 Apple 公证；若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
+从 [GitHub Releases](https://github.com/LvEunjung/ProUse/releases/latest) 下载 Apple Silicon 版 DMG，打开后把 `ProUse.app` 拖到「应用程序」再启动（0.6.1 及更早版本为 ZIP，解压后同样移入「应用程序」）。应用采用本机临时签名，未经 Apple 公证；设置里的更新还会用内置 Ed25519 公钥验证已签名的 `SHA256SUMS`，再校验安装包。若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
 
 1. 在首页点「试读示例」。商品搜索案例包含 3 个功能点，每个只有一句话简介，点击「开始阅读」。
 2. 左侧选「搜索与结果浏览」，右侧会列出 6 个改动文件。点中间第一条检查点，文件树会缩小到搜索入口与历史记录两个文件，并定位到对应逻辑。

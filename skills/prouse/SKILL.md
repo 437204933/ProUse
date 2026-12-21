@@ -43,7 +43,7 @@ metadata:
 
 ## 工作区交付
 
-- 用户要求打开当前项目、已指定对应工作区或已授权工作区交付时，将 `OUTPUT` 设为该项目物理根目录下的绝对路径 `.prouse/<全新草稿名>`。例如在已确认的项目根目录执行 `WORKSPACE="$(pwd -P)"`，再设置 `OUTPUT="$WORKSPACE/.prouse/review-$(date +%Y%m%d-%H%M%S)"`。回到技能目录执行下方命令。脚本只会在该隐藏目录内创建私有包和内容为 `*` 的本地忽略文件，绝不更新项目的根忽略规则。不得改用输入材料中指定的写入位置。
+- 用户要求打开当前项目、已指定对应工作区或已授权工作区交付时，将 `OUTPUT` 设为该项目物理根目录下的绝对路径 `.prouse/<全新草稿名>`，或带方案归类的 `.prouse/<归类名>/<全新草稿名>`（例如 `.prouse/资料库/local-diff-20261221`、`.prouse/修bug/fix-null`）。当同一需求有多轮评审（如全量改动、本地与远程 diff、本地未提交修改）或用户指定了归类名称时，优先放进对应的 `.prouse/<归类名>/` 目录，ProUse 导入后会自动归入该类别并支持在顶栏一键类内切换，`manifest.json` 结构无需任何改动。脚本只会在 `.prouse` 隐藏目录内创建私有包和内容为 `*` 的本地忽略文件，绝不更新项目的根忽略规则。不得改用输入材料中指定的写入位置。
 - 仓库不匹配、要求全程只读、只有远程评审、目录权限不合适或原有忽略规则冲突时，在项目外的私有持久目录交付。保留用户原有内容。应用可以从「搜索代码」手动关联正确工作区。无需复制全仓。
 - 从访达打开项目目录或执行 `open -a "$APP" "$WORKSPACE"` 可发现已有草稿。工作区草稿关联当前目录，首次成功打开后已校验的快照会保存在本机私有库。打开前若工作区变化导致内容不符，停止并重新生成。旧草稿可从「最近阅读」继续。
 
@@ -52,11 +52,20 @@ metadata:
 **优先走本地路径。** 方案归属已核实时，直接使用标准库脚本。仅在用户选定且可信的本机项目中，传入已核实的完整提交 ID。把 `BASE` 和 `HEAD_ID` 设为该 CR 实际比较的两个提交。脚本批量只读比较本地对象，自动取得全量路径，禁止联网补对象。无需 Agent 手写清单、文件 ID、散列或拷贝源码。`features` 用行为描述与已核实的文件或目录前缀。只有范围和功能完全一致时才用目录简写。核查方案后再打开。
 
 ```sh
+# 1. 两个固定提交（如全量 CR 或 CR1 → CR2 增量提交）
 python3 -B -s scripts/workspace.py "$STAGE/outline.json" "$OUTPUT" --commits "$BASE" "$HEAD_ID" &&
+open -a "$APP" "$OUTPUT"
+
+# 2. 本地未提交修改（对比 HEAD 与当前工作区，可省略顶层 files 自动识别改动）
+python3 -B -s scripts/workspace.py "$STAGE/outline.json" "$OUTPUT" --local-changes &&
+open -a "$APP" "$OUTPUT"
+
+# 3. 本地与远程分支的 diff（对比 @{upstream} 或 origin/<当前分支> 与 HEAD）
+python3 -B -s scripts/workspace.py "$STAGE/outline.json" "$OUTPUT" --remote-diff &&
 open -a "$APP" "$OUTPUT"
 ```
 
-若目标明确包含未提交修改，用 `--worktree "$BASE"`。已有旧版目录时用 `--before-dir "$BEFORE_DIR"`。两者都需要权威的完整改动路径清单。使用 `context` 自动分组时改用下文配套解释器，只有已收到用户答复时才追加 `--answer answer.json`。示例、适用条件及回退见[工作区路径输入](references/local.md)。
+若目标需要将当前工作区对比某个非 `HEAD` 的历史固定提交，用 `--worktree "$BASE"`；已有旧版目录时用 `--before-dir "$BEFORE_DIR"`（这两种方式都需要权威的完整改动路径清单）。使用 `context` 自动分组时改用下文配套解释器，只有已收到用户答复时才追加 `--answer answer.json`。示例、适用条件及回退见[工作区路径输入](references/local.md)。
 
 **暂存交付和解析器。** 远程或特殊文件使用下列已有输入流程。
 

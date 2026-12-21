@@ -16,8 +16,16 @@ pub(super) enum Section {
     Updates,
 }
 type Field = Entity<InputState>;
+#[derive(Clone, Debug)]
+pub(super) struct ForgetTarget {
+    pub(super) snapshot_id: Option<String>,
+    pub(super) title: String,
+    pub(super) files: Option<usize>,
+    pub(super) draft_path: Option<PathBuf>,
+    pub(super) remove_draft: bool,
+}
 pub(super) enum Dialog {
-    Forget(String),
+    Forget(ForgetTarget),
     Display,
     Settings(Section),
     Tree,
@@ -30,6 +38,15 @@ pub(super) enum Dialog {
     },
     Onboarding {
         step: u8,
+    },
+    Category {
+        snapshot_id: String,
+        plan_title: String,
+        field: Field,
+    },
+    CategorySwitch {
+        category: String,
+        items: Vec<category::CategoryItem>,
     },
     Feature([Field; 2]),
     Rank,
@@ -614,10 +631,164 @@ impl Reader {
         area
     }
 
-    fn forget(&mut self, key: &str, remove: bool) -> Result<()> {
-        self.store.forget(key, remove)?;
-        self.recent = self.store.recent()?;
+    pub(super) fn prompt_delete_snapshot(
+        &mut self,
+        snapshot_id: String,
+        title: String,
+        files: Option<usize>,
+        known_draft: Option<PathBuf>,
+        default_remove_draft: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let should_lookup = known_draft.is_none();
+        let active_ws = self
+            .book
+            .as_ref()
+            .filter(|b| !b.ephemeral && b.snapshot.manifest.snapshot_id == snapshot_id)
+            .and_then(|b| b.session.workspace.clone());
+        let target_id = snapshot_id.clone();
+        self.dialog(Dialog::Forget(ForgetTarget {
+            snapshot_id: Some(snapshot_id),
+            title,
+            files,
+            draft_path: known_draft,
+            remove_draft: default_remove_draft,
+        }));
+        if should_lookup {
+            let store = self.store.clone();
+            let job = cx.background_executor().spawn(async move {
+                let ws = active_ws.or_else(|| store.workspace_of(&target_id))?;
+                workspace::find_draft(&ws, &target_id).map(|path| (target_id, path))
+            });
+            cx.spawn(async move |v, cx| {
+                let Some((sid, path)) = job.await else {
+                    return;
+                };
+                let _ = v.update(cx, |v, cx| {
+                    if let Some(Dialog::Forget(target)) = &mut v.dialog
+                        && target.snapshot_id.as_deref() == Some(sid.as_str())
+                        && target.draft_path.is_none()
+                    {
+                        target.draft_path = Some(path);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn prompt_delete_draft(&mut self, draft: &workspace::Draft, cx: &mut Context<Self>) {
+        if let Some(r) = self
+            .recent
+            .iter()
+            .find(|r| r.snapshot_id == draft.snapshot_id)
+            .cloned()
+        {
+            self.prompt_delete_snapshot(
+                r.snapshot_id,
+                r.title,
+                Some(r.files),
+                Some(draft.path.clone()),
+                true,
+                cx,
+            );
+        } else {
+            self.dialog(Dialog::Forget(ForgetTarget {
+                snapshot_id: None,
+                title: draft.title.clone(),
+                files: None,
+                draft_path: Some(draft.path.clone()),
+                remove_draft: true,
+            }));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn prompt_delete_current(&mut self, cx: &mut Context<Self>) {
+        let Some(book) = &self.book else {
+            return;
+        };
+        if book.ephemeral {
+            return;
+        }
+        let sid = book.snapshot.manifest.snapshot_id.clone();
+        let title = book.snapshot.manifest.title.clone();
+        let files = book.snapshot.manifest.files.len();
+        self.prompt_delete_snapshot(sid, title, Some(files), None, false, cx);
+    }
+
+    fn forget(
+        &mut self,
+        remove_copy: bool,
+        delete_draft: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let Some(Dialog::Forget(target)) = &self.dialog else {
+            return Ok(());
+        };
+        let target = target.clone();
+        let was_open = target.snapshot_id.as_deref().is_some_and(|id| {
+            self.book
+                .as_ref()
+                .is_some_and(|b| !b.ephemeral && b.snapshot.manifest.snapshot_id == id)
+        });
+        let draft_to_delete = if delete_draft {
+            target.draft_path.clone()
+        } else {
+            None
+        };
+        ensure!(
+            target.snapshot_id.is_some() || draft_to_delete.is_some(),
+            tr("找不到可删除的方案", "No plan selected to delete")
+        );
+        if let Some(id) = target.snapshot_id.as_deref() {
+            self.store.forget(id, remove_copy)?;
+            if was_open {
+                self.leave_book(w, cx);
+            }
+        }
+        let draft_err = draft_to_delete
+            .as_deref()
+            .and_then(|path| workspace::delete_draft(path, target.snapshot_id.as_deref()).err());
+        if let Ok(r) = self.store.recent() {
+            self.recent = r;
+        }
+        self.categories = self.store.categories().unwrap_or_default();
+        if let Some(err) = draft_err {
+            if target.snapshot_id.is_some() {
+                self.close_dialog();
+                self.toast(
+                    trf!(
+                        "本机记录已处理，但工作区草稿删除失败 · {err:#}",
+                        "Local entry updated, but workspace draft deletion failed · {err:#}"
+                    ),
+                    cx,
+                );
+                cx.notify();
+                return Ok(());
+            }
+            return Err(err);
+        }
         self.close_dialog();
+        let notice = match (target.snapshot_id.is_some(), remove_copy, draft_to_delete.is_some()) {
+            (true, true, true) => tr(
+                "已删除本机副本和工作区草稿",
+                "Deleted local copy and workspace draft",
+            ),
+            (true, true, false) => tr("已删除方案本机副本", "Deleted local copy"),
+            (true, false, true) => tr(
+                "已移除记录并删除工作区草稿",
+                "Removed entry and deleted workspace draft",
+            ),
+            (true, false, false) => tr("已从最近阅读移除", "Removed from Recent"),
+            (false, _, true) => tr("已删除工作区草稿", "Deleted workspace draft"),
+            (false, _, false) => tr("未执行删除", "Nothing deleted"),
+        };
+        self.toast(notice, cx);
+        cx.notify();
         Ok(())
     }
     fn use_candidate(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
@@ -1092,39 +1263,150 @@ impl Reader {
                     move |v, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(call.clone()));
                         v.close_dialog();
-                        v.toast(
-                            tr(
-                                "已复制，回到原对话粘贴即可",
-                                "Copied. Paste it into the original chat",
-                            ),
-                            cx,
-                        );
                         Ok(())
                     },
                 ));
             }
-            Dialog::Forget(id) => {
-                title = tr("从最近阅读移除", "Remove from Recent");
-                body=body.child(label(tr("仅移除记录可保留本机的文件和进度。删除副本会同时删除这个快照的本机草案、已读与位置，无法撤销。原始阅读包始终保留。", "Removing only the entry keeps local files and progress. Deleting the copy also deletes this snapshot's local draft, read state, and position, and cannot be undone. The original review package is always kept."),p.text,14.));
-                let a = id.clone();
-                let b = id.clone();
-                foot = foot
-                    .child(self.btn(
-                        "delete-copy",
-                        tr("移除并删除本机副本", "Remove and Delete Local Copy"),
-                        Kind::Danger,
-                        cx,
-                        move |v, _, _| {
-                            if let Err(e) = v.forget(&a, true) {
-                                v.validation = format!("{e:#}");
-                            }
-                        },
-                    ))
-                    .child(self.primary(
-                        tr("仅移除记录", "Remove Entry Only"),
-                        cx,
-                        move |v, _, _| v.forget(&b, false),
-                    ));
+            Dialog::Forget(target) => {
+                title = tr("删除方案", "Delete Plan");
+                let has_snapshot = target.snapshot_id.is_some();
+                let draft_rel = target.draft_path.as_deref().map(workspace::draft_label);
+                let meta = match (target.files, target.snapshot_id.as_deref()) {
+                    (Some(n), Some(id)) => trf!(
+                        "{n} 个文件  ·  {}",
+                        "{n} file(s)  ·  {}",
+                        id.get(2..10).unwrap_or_default()
+                    ),
+                    (_, Some(id)) => id.get(2..10).unwrap_or_default().to_string(),
+                    (_, None) => tr("工作区草稿（未导入本机记录）", "Workspace draft (not yet imported)").into(),
+                };
+                body = body
+                    .child(strong(target.title.clone(), p.text, 15.))
+                    .child(label(meta, p.weak, 12.5).font_family("Menlo"));
+                if has_snapshot {
+                    body = body.child(
+                        label(
+                            tr(
+                                "仅移除记录可保留本机副本与已读进度。删除本机副本会同时删除该方案的草案、已读记录、归类与阅读位置，无法撤销。",
+                                "Removing the entry keeps local files and progress. Deleting the local copy also removes this plan's draft, read state, category, and reading position, and cannot be undone.",
+                            ),
+                            p.text,
+                            14.,
+                        )
+                        .line_height(px(22.)),
+                    );
+                    if let Some(rel) = draft_rel {
+                        let checked = target.remove_draft;
+                        body = body.child(
+                            col()
+                                .gap_1()
+                                .pt_1()
+                                .child(
+                                    row().child(self.btn(
+                                        "toggle-delete-draft",
+                                        if checked {
+                                            tr("☑ 同时删除工作区草稿", "☑ Also delete workspace draft")
+                                        } else {
+                                            tr("☐ 同时删除工作区草稿", "☐ Also delete workspace draft")
+                                        },
+                                        if checked { Kind::On } else { Kind::Normal },
+                                        cx,
+                                        |v, _, _| {
+                                            if let Some(Dialog::Forget(t)) = &mut v.dialog {
+                                                t.remove_draft = !t.remove_draft;
+                                            }
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    label(
+                                        trf!(
+                                            "{rel}（不会改动业务源码）",
+                                            "{rel} (never touches source files)"
+                                        ),
+                                        p.faint,
+                                        12.,
+                                    )
+                                    .font_family("Menlo"),
+                                ),
+                        );
+                    }
+                    let delete_draft = target.remove_draft && target.draft_path.is_some();
+                    foot = row()
+                        .flex_none()
+                        .gap_2()
+                        .justify_end()
+                        .child(self.btn(
+                            "dismiss",
+                            tr("取消", "Cancel"),
+                            Kind::Normal,
+                            cx,
+                            |v, _, _| v.close_dialog(),
+                        ))
+                        .child(self.btn(
+                            "remove-entry",
+                            tr("仅移除记录", "Remove Entry Only"),
+                            Kind::Quiet,
+                            cx,
+                            move |v, w, cx| {
+                                if let Err(e) = v.forget(false, false, w, cx) {
+                                    v.validation = format!("{e:#}");
+                                }
+                            },
+                        ))
+                        .child(self.btn(
+                            "delete-copy",
+                            if delete_draft {
+                                tr("删除副本和草稿", "Delete Copy and Draft")
+                            } else {
+                                tr("删除本机副本", "Delete Local Copy")
+                            },
+                            Kind::Danger,
+                            cx,
+                            move |v, w, cx| {
+                                if let Err(e) = v.forget(true, delete_draft, w, cx) {
+                                    v.validation = format!("{e:#}");
+                                }
+                            },
+                        ));
+                } else {
+                    let rel = draft_rel.unwrap_or_default();
+                    body = body
+                        .child(
+                            label(
+                                tr(
+                                    "将从工作区 .prouse/ 目录删除该草稿文件夹，无法撤销，不会改动你的业务源码。",
+                                    "Deletes this draft folder inside the workspace .prouse/ directory. This cannot be undone and never touches your source files.",
+                                ),
+                                p.text,
+                                14.,
+                            )
+                            .line_height(px(22.)),
+                        )
+                        .child(label(rel, p.weak, 12.5).font_family("Menlo"));
+                    foot = row()
+                        .flex_none()
+                        .gap_2()
+                        .justify_end()
+                        .child(self.btn(
+                            "dismiss",
+                            tr("取消", "Cancel"),
+                            Kind::Normal,
+                            cx,
+                            |v, _, _| v.close_dialog(),
+                        ))
+                        .child(self.btn(
+                            "delete-draft",
+                            tr("删除工作区草稿", "Delete Workspace Draft"),
+                            Kind::Danger,
+                            cx,
+                            |v, w, cx| {
+                                if let Err(e) = v.forget(false, true, w, cx) {
+                                    v.validation = format!("{e:#}");
+                                }
+                            },
+                        ));
+                }
             }
             Dialog::Feature(fields) => {
                 title = tr("归入同一功能", "Group into One Feature");
@@ -1206,37 +1488,67 @@ impl Reader {
                 }
                 for (i, draft) in drafts.entries.iter().enumerate() {
                     let path = draft.path.clone();
+                    let draft_for_delete = draft.clone();
+                    let cat_badge = draft.category.clone();
                     body = body.child(
-                        col()
-                            .id(("draft", i))
+                        row()
                             .w(px(526.))
                             .flex_none()
                             .p_2()
+                            .gap_2()
                             .rounded_md()
-                            .gap_1()
-                            .child(
-                                strong(draft.title.clone(), p.text, 15.)
-                                    .w(px(508.))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden(),
-                            )
-                            .child(
-                                label(
-                                    format!(
-                                        "{}   ·   {}",
-                                        draft.version,
-                                        path.file_name().unwrap_or_default().to_string_lossy()
-                                    ),
-                                    p.weak,
-                                    12.,
-                                )
-                                .w(px(508.))
-                                .whitespace_nowrap()
-                                .overflow_hidden(),
-                            )
-                            .cursor_pointer()
                             .hover(move |s| s.bg(p.raised))
-                            .on_click(cx.listener(move |v, _, _, cx| v.import(path.clone(), cx))),
+                            .child(
+                                col()
+                                    .id(("draft", i))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.import(path.clone(), cx)
+                                    }))
+                                    .child(
+                                        row()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_2()
+                                            .child(
+                                                strong(draft.title.clone(), p.text, 15.)
+                                                    .min_w_0()
+                                                    .whitespace_nowrap()
+                                                    .overflow_hidden(),
+                                            )
+                                            .when_some(cat_badge, |el, c| {
+                                                el.child(badge(c, p.accent))
+                                            }),
+                                    )
+                                    .child(
+                                        label(
+                                            format!(
+                                                "{}   ·   {}",
+                                                draft.version,
+                                                draft
+                                                    .path
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                            ),
+                                            p.weak,
+                                            12.,
+                                        )
+                                        .w_full()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden(),
+                                    ),
+                            )
+                            .child(self.btn(
+                                ("draft-delete", i),
+                                tr("删除", "Delete"),
+                                Kind::Quiet,
+                                cx,
+                                move |v, _, cx| v.prompt_delete_draft(&draft_for_delete, cx),
+                            )),
                     );
                 }
                 if drafts.invalid > 0 {
@@ -1406,7 +1718,16 @@ impl Reader {
                             v.close_dialog();
                             v.choose(cx);
                         },
-                    ));
+                    ))
+                    .when(!self.book().ephemeral, |el| {
+                        el.child(self.btn(
+                            "delete-plan",
+                            tr("删除方案…", "Delete Plan…"),
+                            Kind::Danger,
+                            cx,
+                            |v, _, cx| v.prompt_delete_current(cx),
+                        ))
+                    });
                 if !draft && s.mode == Mode::Flat && s.confirmed.is_some() {
                     actions = actions.child(self.btn(
                         "back-modules",
@@ -1556,6 +1877,22 @@ impl Reader {
                                         }),
                                 ),
                             );
+                        if self.scope_state().is_some() {
+                            pane = pane
+                                .child(strong(tr("阅读范围", "Reading scope"), p.weak, 13.).pt_2())
+                                .child(row().child(self.scope_button(cx)))
+                                .child(
+                                    label(
+                                        tr(
+                                            "自动过滤测试、快照与纯文档，保留已有进度。",
+                                            "Filters out tests, snapshots, and pure docs; progress is kept.",
+                                        ),
+                                        p.faint,
+                                        12.5,
+                                    )
+                                    .line_height(px(20.)),
+                                );
+                        }
                     }
                     Section::Look => {
                         if let Some(book) = &self.book {
@@ -1768,6 +2105,22 @@ impl Reader {
             }
             Dialog::Onboarding { step } => {
                 let (t, b, f) = self.render_onboarding(*step, cx);
+                title = t;
+                body = b;
+                foot = f;
+            }
+            Dialog::Category {
+                snapshot_id,
+                plan_title,
+                field,
+            } => {
+                let (t, b, f) = self.render_category_editor(snapshot_id, plan_title, field, cx);
+                title = t;
+                body = b;
+                foot = f;
+            }
+            Dialog::CategorySwitch { category, items } => {
+                let (t, b, f) = self.render_category_switcher(category, items, cx);
                 title = t;
                 body = b;
                 foot = f;

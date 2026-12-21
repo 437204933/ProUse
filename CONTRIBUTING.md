@@ -27,6 +27,9 @@ swift tools/verify_frames.swift
 python3 -B tools/bundle.py
 codesign --verify --deep --strict "dist/ProUse.app"
 file dist/ProUse.app/Contents/MacOS/prouse
+# 4. 为发布包生成 Ed25519 签名的校验清单（私钥放在仓库外）
+# 首次使用可执行：openssl genpkey -algorithm ED25519 -out ~/.config/prouse/update-signing-key.pem && chmod 600 ~/.config/prouse/update-signing-key.pem
+tools/sign_update.sh dist
 ```
 
 如改动了 `skills/prouse/`，请同时跑 Python 单元测试：
@@ -43,3 +46,4 @@ python3 -B -s -m unittest discover -s tests -v
 - 涉及 UI 变化时，请附上 `1366×768` 与/或 `920×600` 的实际渲染截图（`.build/frames/` 产物）。
 - 涉及快捷键变更时，保留 `⌃⌘F` 给 macOS 系统全屏，全局代码搜索固定为 `⌘⇧F`。
 - 涉及双语文档或新手引导文案时，请同步更新中英文两侧内容。
+- 合入 `main` 时会自动运行 [release.yml](.github/workflows/release.yml)：只要 `Cargo.toml`（与 `Cargo.lock`）里的版本号尚无对应 GitHub Release（`vX.Y.Z`），就会在 Apple Silicon Runner 上跑测试、构建 `DMG` / `ZIP`、使用 Repository Secret `PROUSE_UPDATE_SIGNING_KEY` 签名 `SHA256SUMS` 并自动发版；未升版本的文档/测试 PR 会自动跳过。

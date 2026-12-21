@@ -21,6 +21,7 @@ use prouse::{
 use std::{path::PathBuf, time::Duration};
 
 mod browse;
+mod category;
 mod dialog;
 mod explorer;
 mod onboarding;
@@ -84,7 +85,7 @@ enum Upgrade {
 }
 enum Opened {
     Choices(workspace::Drafts),
-    Package(Box<Book>, Option<PathBuf>),
+    Package(Box<Book>, Option<PathBuf>, Option<String>),
 }
 enum Pane {
     Overview,
@@ -97,6 +98,8 @@ pub struct Reader {
     store: Store,
     book: Option<Book>,
     recent: Vec<Recent>,
+    categories: std::collections::BTreeMap<String, String>,
+    home_category: Option<String>,
     focus: FocusHandle,
     window: AnyWindowHandle,
     opening: Option<PathBuf>,
@@ -220,10 +223,13 @@ impl Reader {
         } else {
             None
         };
+        let categories = store.categories().unwrap_or_default();
         Self {
             store,
             book: None,
             recent,
+            categories,
+            home_category: None,
             focus,
             window: window.window_handle(),
             opening: None,
@@ -608,9 +614,12 @@ impl Reader {
         let job = cx.background_executor().spawn(async move {
             match workspace::discover(&path)? {
                 Start::Workspace(drafts) => Ok(Opened::Choices(drafts)),
-                Start::Package(pkg, root) => store
-                    .open(&pkg)
-                    .map(|book| Opened::Package(Box::new(book), root)),
+                Start::Package(pkg, root) => {
+                    let cat = workspace::inferred_category(&pkg);
+                    store
+                        .open(&pkg)
+                        .map(|book| Opened::Package(Box::new(book), root, cat))
+                }
             }
         });
         cx.spawn(async move |v, cx| {
@@ -620,7 +629,14 @@ impl Reader {
                     let path = v.opening.take();
                     match result {
                         Ok(Opened::Choices(drafts)) => v.dialog(Dialog::Drafts(drafts)),
-                        Ok(Opened::Package(b, root)) => {
+                        Ok(Opened::Package(b, root, inferred_cat)) => {
+                            let sid = b.snapshot.manifest.snapshot_id.clone();
+                            if let Some(cat) = inferred_cat
+                                && !v.categories.contains_key(&sid)
+                                && v.store.set_category(&sid, Some(&cat)).is_ok()
+                            {
+                                v.categories.insert(sid, cat);
+                            }
                             v.reset_pane(cx);
                             v.browse.reset();
                             v.browse.field.update(cx,|field,cx|field.set_value("",window,cx));
@@ -706,17 +722,23 @@ impl Reader {
         };
         row()
             .id("in-find-bar")
-            .flex_none()
-            .h(px(38.))
+            .absolute()
+            .top(px(36.))
+            .right(px(22.))
+            .w(px(396.))
+            .occlude()
+            .h(px(40.))
             .px_2()
-            .gap_2()
-            .bg(p.panel)
-            .border_b_1()
+            .gap_1()
+            .rounded_lg()
+            .bg(p.canvas)
+            .border_1()
             .border_color(p.line)
+            .shadow_lg()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex_1()
-                    .max_w(px(340.))
                     .min_w(px(120.))
                     .on_action(cx.listener(|v, _: &gpui_component::input::Enter, _, cx| {
                         cx.stop_propagation();
@@ -731,7 +753,7 @@ impl Reader {
                 el.child(
                     label(status, if total == 0 { p.danger } else { p.weak }, 12.)
                         .flex_none()
-                        .min_w(px(44.)),
+                        .min_w(px(38.)),
                 )
             })
             .child(self.btn(
@@ -782,7 +804,6 @@ impl Reader {
                     }
                 },
             ))
-            .child(spacer())
             .child(self.btn("find-close", "×", Kind::Quiet, cx, |v, w, cx| {
                 v.close_in_find(w, cx)
             }))
@@ -812,24 +833,29 @@ impl Reader {
         self.zen = !self.zen;
         cx.notify();
     }
+    pub(super) fn leave_book(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.reset_pane(cx);
+        self.clear_filter(w, cx);
+        self.browse.reset();
+        self.explorer = explorer::Explorer::default();
+        self.editing = false;
+        self.zen = false;
+        self.book = None;
+        Self::appearance(None, w, cx);
+        self.close_dialog();
+        self.failure.clear();
+        self.retry = None;
+        self.message.clear();
+        self.save_error.clear();
+        match self.store.recent() {
+            Ok(r) => self.recent = r,
+            Err(e) => self.failure = format!("{e:#}"),
+        };
+        self.categories = self.store.categories().unwrap_or_default();
+    }
     fn home(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.persist(cx) {
-            self.reset_pane(cx);
-            self.clear_filter(w, cx);
-            self.browse.reset();
-            self.explorer = explorer::Explorer::default();
-            self.editing = false;
-            self.zen = false;
-            self.book = None;
-            Self::appearance(None, w, cx);
-            self.close_dialog();
-            self.failure.clear();
-            self.retry = None;
-            self.message.clear();
-            match self.store.recent() {
-                Ok(r) => self.recent = r,
-                Err(e) => self.failure = format!("{e:#}"),
-            };
+            self.leave_book(w, cx);
         }
     }
     fn switch(&mut self, w: &mut Window, cx: &mut Context<Self>, f: impl FnOnce(&mut Session)) {
@@ -1038,8 +1064,7 @@ impl Reader {
                         .and_then(|c| c.read(cx).selected_word())
                         .map(str::to_owned)
                     {
-                        cx.write_to_clipboard(ClipboardItem::new_string(word.clone()));
-                        self.toast(trf!("已复制：{word}", "Copied: {word}"), cx);
+                        cx.write_to_clipboard(ClipboardItem::new_string(word));
                     }
                 }
                 "[" => {
@@ -1088,8 +1113,220 @@ fn logo(edge: f32) -> impl IntoElement {
 }
 
 impl Reader {
+    fn recent_row(&self, i: usize, item: &Recent, show_badge: bool, cx: &Context<Self>) -> Div {
+        let p = self.p;
+        let snapshot = item.snapshot_id.clone();
+        let forget = snapshot.clone();
+        let forget_title = item.title.clone();
+        let forget_files = item.files;
+        let cat_sid = snapshot.clone();
+        let cat_title = item.title.clone();
+        let cat_badge = show_badge
+            .then(|| self.categories.get(&snapshot).cloned())
+            .flatten();
+        row()
+            .flex_none()
+            .h(px(48.))
+            .gap_2()
+            .px_2()
+            .rounded_md()
+            .hover(move |s| s.bg(p.raised))
+            .child(
+                row()
+                    .id(("recent", i))
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .gap_2()
+                    .cursor_pointer()
+                    .child(
+                        strong(item.title.clone(), p.text, 14.)
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .when_some(cat_badge, |el, c| el.child(badge(c, p.accent)))
+                    .child(spacer())
+                    .child(
+                        label(format!("{} 个文件", item.files), p.weak, 13.)
+                            .flex_none(),
+                    )
+                    .child(
+                        label(
+                            snapshot.get(2..10).unwrap_or_default().to_string(),
+                            p.weak,
+                            12.,
+                        )
+                        .font_family("Menlo")
+                        .flex_none(),
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        match v.store.path(&snapshot) {
+                            Ok(path) => v.import(path, cx),
+                            Err(e) => {
+                                v.retry = None;
+                                v.failure = format!("无法打开这份阅读记录 · {e:#}");
+                            }
+                        }
+                    })),
+            )
+            .child(self.btn(
+                ("categorize", i),
+                "归类",
+                Kind::Quiet,
+                cx,
+                move |v, w, cx| v.open_category_editor(cat_sid.clone(), cat_title.clone(), w, cx),
+            ))
+            .child(self.btn(
+                ("forget", i),
+                tr("删除", "Delete"),
+                Kind::Quiet,
+                cx,
+                move |v, _, cx| {
+                    v.prompt_delete_snapshot(
+                        forget.clone(),
+                        forget_title.clone(),
+                        Some(forget_files),
+                        None,
+                        false,
+                        cx,
+                    )
+                },
+            ))
+    }
+
     fn welcome(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
+        let mut active_cats: Vec<String> = Vec::new();
+        let mut uncategorized_count = 0usize;
+        for item in &self.recent {
+            if let Some(c) = self.categories.get(&item.snapshot_id) {
+                if !active_cats.contains(c) {
+                    active_cats.push(c.clone());
+                }
+            } else {
+                uncategorized_count += 1;
+            }
+        }
+        let has_cats = !active_cats.is_empty();
+        let active_filter = self.home_category.as_deref().filter(|f| {
+            if f.is_empty() {
+                has_cats && uncategorized_count > 0
+            } else {
+                active_cats.iter().any(|c| c == f)
+            }
+        });
+
+        let mut header_row = row().gap_2().flex_none().child(strong("最近阅读", p.weak, 13.));
+        if has_cats {
+            header_row = header_row.child(spacer()).child(self.btn(
+                "cat-filter-all",
+                format!("全部 ({})", self.recent.len()),
+                if active_filter.is_none() {
+                    Kind::On
+                } else {
+                    Kind::Quiet
+                },
+                cx,
+                |v, _, _| v.home_category = None,
+            ));
+            for (idx, cat) in active_cats.iter().enumerate() {
+                let count = self
+                    .recent
+                    .iter()
+                    .filter(|r| self.categories.get(&r.snapshot_id) == Some(cat))
+                    .count();
+                let picked = cat.clone();
+                let is_on = active_filter == Some(cat.as_str());
+                header_row = header_row.child(self.btn(
+                    ("cat-filter", idx),
+                    format!("{cat} ({count})"),
+                    if is_on { Kind::On } else { Kind::Quiet },
+                    cx,
+                    move |v, _, _| v.home_category = Some(picked.clone()),
+                ));
+            }
+            if uncategorized_count > 0 {
+                header_row = header_row.child(self.btn(
+                    "cat-filter-none",
+                    format!("未归类 ({uncategorized_count})"),
+                    if active_filter == Some("") {
+                        Kind::On
+                    } else {
+                        Kind::Quiet
+                    },
+                    cx,
+                    |v, _, _| v.home_category = Some(String::new()),
+                ));
+            }
+        }
+
+        let mut list = col().id("recent-scroll").flex_1().overflow_y_scroll();
+        if self.recent.is_empty() {
+            list = list.child(
+                col()
+                    .items_center()
+                    .py_4()
+                    .gap_2()
+                    .child(strong("还没有阅读记录", p.text, 15.))
+                    .child(label(
+                        "打开本地阅读包或 manifest.json，之后可以从这里继续。",
+                        p.weak,
+                        13.,
+                    )),
+            );
+        } else if !has_cats || active_filter.is_some() {
+            for (i, item) in self.recent.iter().enumerate() {
+                let item_cat = self.categories.get(&item.snapshot_id).map(String::as_str);
+                let keep = match active_filter {
+                    None => true,
+                    Some("") => item_cat.is_none(),
+                    Some(c) => item_cat == Some(c),
+                };
+                if keep {
+                    list = list.child(self.recent_row(i, item, false, cx));
+                }
+            }
+        } else {
+            for cat in &active_cats {
+                let group_items: Vec<(usize, &Recent)> = self
+                    .recent
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| self.categories.get(&r.snapshot_id) == Some(cat))
+                    .collect();
+                list = list.child(
+                    row()
+                        .px_2()
+                        .pt_2()
+                        .pb_1()
+                        .gap_2()
+                        .child(badge(cat.clone(), p.accent))
+                        .child(label(format!("{} 份方案", group_items.len()), p.faint, 12.)),
+                );
+                for (i, item) in group_items {
+                    list = list.child(self.recent_row(i, item, false, cx));
+                }
+            }
+            if uncategorized_count > 0 {
+                list = list.child(
+                    row()
+                        .px_2()
+                        .pt_3()
+                        .pb_1()
+                        .gap_2()
+                        .child(strong("未归类", p.faint, 12.)),
+                );
+                for (i, item) in self
+                    .recent
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !self.categories.contains_key(&r.snapshot_id))
+                {
+                    list = list.child(self.recent_row(i, item, false, cx));
+                }
+            }
+        }
+
         let recent = col()
             .w_full()
             .max_w(px(664.))
@@ -1099,81 +1336,8 @@ impl Reader {
             .border_color(p.line)
             .pt_4()
             .gap_2()
-            .child(strong(tr("最近阅读", "Recent"), p.weak, 13.).flex_none())
-            .child(
-                col()
-                    .id("recent-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .when(self.recent.is_empty(), |d| {
-                        d.child(
-                            col()
-                                .items_center()
-                                .py_4()
-                                .gap_2()
-                                .child(strong(tr("还没有阅读记录", "Nothing read yet"), p.text, 15.))
-                                .child(label(
-                                    tr("打开本地阅读包或 manifest.json，之后可以从这里继续。", "Open a local review package or manifest.json, then pick up from here later."),
-                                    p.weak,
-                                    13.,
-                                )),
-                        )
-                    })
-                    .children(self.recent.iter().enumerate().map(|(i, item)| {
-                        let snapshot = item.snapshot_id.clone();
-                        let forget = snapshot.clone();
-                        row()
-                            .flex_none()
-                            .h(px(48.))
-                            .gap_3()
-                            .px_2()
-                            .rounded_md()
-                            .hover(move |s| s.bg(p.raised))
-                            .child(
-                                row()
-                                    .id(("recent", i))
-                                    .flex_1()
-                                    .h_full()
-                                    .gap_3()
-                                    .cursor_pointer()
-                                    .child(
-                                        strong(item.title.clone(), p.text, 14.)
-                                            .min_w_0()
-                                            .truncate(),
-                                    )
-                                    .child(spacer())
-                                    .child(
-                                        label(trf!("{} 个文件", "{} file(s)", item.files), p.weak, 13.)
-                                            .flex_none(),
-                                    )
-                                    .child(
-                                        label(
-                                            snapshot.get(2..10).unwrap_or_default().to_string(),
-                                            p.weak,
-                                            12.,
-                                        )
-                                        .font_family("Menlo")
-                                        .flex_none(),
-                                    )
-                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                        match v.store.path(&snapshot) {
-                                            Ok(path) => v.import(path, cx),
-                                            Err(e) => {
-                                                v.retry = None;
-                                                v.failure = trf!("无法打开这份阅读记录 · {e:#}", "Cannot open this entry · {e:#}");
-                                            }
-                                        }
-                                    })),
-                            )
-                            .child(self.btn(
-                                ("forget", i),
-                                tr("移除", "Remove"),
-                                Kind::Quiet,
-                                cx,
-                                move |v, _, _| v.dialog(Dialog::Forget(forget.clone())),
-                            ))
-                    })),
-            );
+            .child(header_row)
+            .child(list);
         col()
             .flex_1()
             .w_full()
@@ -1290,14 +1454,38 @@ impl Reader {
                         tr("复制调用示例", "Copy Example Prompt"),
                         Kind::Normal,
                         cx,
-                        |v, _, cx| {
+                        |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(call().to_string()));
-                            v.toast(tr("已复制调用示例", "Example prompt copied"), cx);
                         },
                     )),
             )
     }
 
+    pub(super) fn scope_state(&self) -> Option<(bool, usize)> {
+        let book = self.book.as_ref()?;
+        if book.ephemeral || !self.snap().features.active() {
+            return None;
+        }
+        let scope = self.scope();
+        Some((scope.active(), scope.count()))
+    }
+    pub(super) fn scope_button(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let (active, hidden) = self.scope_state().unwrap_or((false, 0));
+        self.btn(
+            "features-only",
+            if active {
+                trf!(
+                    "✓ 只看功能改动 · 隐藏 {hidden}",
+                    "✓ Feature changes only · {hidden} hidden"
+                )
+            } else {
+                tr("只看功能改动", "Feature changes only").into()
+            },
+            if active { Kind::On } else { Kind::Normal },
+            cx,
+            |v, _, cx| v.toggle_scope(cx),
+        )
+    }
     fn header(&self, cx: &Context<Self>) -> Div {
         let p = self.p;
         let s = self.session();
@@ -1305,7 +1493,6 @@ impl Reader {
         let draft = s.mode == Mode::Draft;
         let scope = self.scope();
         let (n, total) = scope.progress(&self.snap().sorted, &s.read_file_ids);
-        let hidden = scope.count();
         row()
             .flex_none()
             .h(px(54.))
@@ -1384,30 +1571,40 @@ impl Reader {
                         .truncate(),
                     ),
             )
-            .when(!self.book().ephemeral && self.snap().features.active(), |el| {
-                el.child(
-                    self.btn(
-                        "features-only",
-                        if scope.active() {
-                            trf!("✓ 只看功能改动  ·  隐藏 {hidden}", "✓ Feature changes only  ·  {hidden} hidden")
-                        } else {
-                            tr("只看功能改动", "Feature changes only").into()
-                        },
-                        if scope.active() {
-                            Kind::On
-                        } else {
-                            Kind::Quiet
-                        },
-                        cx,
-                        |v, _, cx| v.toggle_scope(cx),
-                    )
-                    .tooltip(move |w, cx| {
-                        gpui_component::tooltip::Tooltip::new(
-                            tr("自动过滤测试、快照与纯文档，保留已有进度", "Filters out tests, snapshots, and pure docs; progress is kept"),
+            .when(!self.book().ephemeral, |el| {
+                if let Some(cat) = self.current_category().map(str::to_owned) {
+                    el.child(
+                        self.btn(
+                            "category-switch",
+                            format!("{cat} ▾"),
+                            Kind::Normal,
+                            cx,
+                            |v, _, cx| v.open_category_switcher(cx),
                         )
-                        .build(w, cx)
-                    }),
-                )
+                        .max_w(px(124.))
+                        .overflow_hidden()
+                        .tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new("切换同归类阅读方案或修改归类")
+                                .build(w, cx)
+                        }),
+                    )
+                } else if !self.short {
+                    let sid = m.snapshot_id.clone();
+                    let title = m.title.clone();
+                    el.child(
+                        self.btn("category-set", "归类", Kind::Quiet, cx, move |v, w, cx| {
+                            v.open_category_editor(sid.clone(), title.clone(), w, cx)
+                        })
+                        .tooltip(|w, cx| {
+                            gpui_component::tooltip::Tooltip::new(
+                                "设置方案归类（如：资料库、修 Bug）",
+                            )
+                            .build(w, cx)
+                        }),
+                    )
+                } else {
+                    el
+                }
             })
             .when(!draft, |el| {
                 let bound = s.workspace.clone();
@@ -1457,13 +1654,6 @@ impl Reader {
                                 ),
                         )
                     })
-                    .child(self.btn(
-                        "search-code",
-                        tr("搜索代码  ⌘⇧F", "Search code  ⌘⇧F"),
-                        Kind::Quiet,
-                        cx,
-                        |v, w, cx| v.show_search(w, cx),
-                    ))
             })
             .when(draft && self.editing, |el| {
                 el.child(self.btn(
@@ -1596,7 +1786,7 @@ impl Reader {
                             .truncate(),
                     )
                     .child(self.btn(
-                        "dismiss",
+                        "dismiss-toast",
                         tr("知道了", "Got it"),
                         Kind::Quiet,
                         cx,

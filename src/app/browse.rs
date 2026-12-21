@@ -973,11 +973,10 @@ impl Reader {
                                 tr("复制", "Copy"),
                                 Kind::Quiet,
                                 cx,
-                                move |v, _, cx| {
+                                move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         copy_path.clone(),
                                     ));
-                                    v.toast(tr("已复制路径与行号", "Path and line copied"), cx);
                                 },
                             )
                             .tooltip(|w, cx| {
@@ -990,13 +989,18 @@ impl Reader {
                         )
                         .when(self.zen, |el| el.child(self.exit_zen_button(cx))),
                 )
-                .when(self.in_find_open, |el| el.child(self.find_bar(view, cx)))
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
-                        .capture_any_mouse_down(cx.listener(|v, _, w, _| v.focus.focus(w)))
-                        .child(view.clone()),
+                        .child(
+                            div()
+                                .size_full()
+                                .capture_any_mouse_down(cx.listener(|v, _, w, _| v.focus.focus(w)))
+                                .child(view.clone()),
+                        )
+                        .when(self.in_find_open, |el| el.child(self.find_bar(view, cx))),
                 ),
         )
     }

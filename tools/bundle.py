@@ -3,6 +3,7 @@
 import hashlib
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -52,14 +53,24 @@ with tempfile.TemporaryDirectory(prefix="bundle-", dir=base) as tmp:
     resources.mkdir(parents=True)
     (files / "MacOS").mkdir()
     shutil.copy2(binary, files / "MacOS" / executable)
+    cargo_text = (root / "Cargo.toml").read_text(encoding="utf-8")
+    ver_match = re.search(r'^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', cargo_text, re.M)
+    if not ver_match:
+        raise SystemExit("Cannot read package version from Cargo.toml.")
+    app_version = ver_match.group(1)
+    try:
+        count = int(subprocess.check_output(["git", "rev-list", "--count", "HEAD"], cwd=root, text=True).strip())
+        build_number = str(max(9, count))
+    except Exception:
+        build_number = "9"
     info = dict(
         CFBundleExecutable=executable,
         CFBundleIdentifier=bundle_id,
         CFBundleDisplayName=name,
         CFBundleName=name,
         CFBundlePackageType="APPL",
-        CFBundleVersion="8",
-        CFBundleShortVersionString="0.6.1",
+        CFBundleVersion=build_number,
+        CFBundleShortVersionString=app_version,
         CFBundleInfoDictionaryVersion="6.0",
         LSMinimumSystemVersion="13.0",
         NSHighResolutionCapable=True,

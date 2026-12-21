@@ -45,6 +45,62 @@ def check_ids(commits):
             "Pass full, pinned commit IDs")
 
 
+def resolve_ref(root, ref):
+    require(isinstance(ref, str) and ref and not ref.startswith("-") and "\0" not in ref,
+            "Invalid Git revision reference")
+    out = git(root, "rev-parse", "--verify", "--quiet", ref + "^{commit}").decode("ascii").strip()
+    check_ids([out])
+    return out
+
+
+def resolve_remote_pair(root, upstream_ref):
+    head_id = resolve_ref(root, "HEAD")
+    branch = git(root, "rev-parse", "--abbrev-ref", "HEAD").decode("utf-8", "replace").strip()
+    candidates = [upstream_ref] if upstream_ref and upstream_ref != "@{upstream}" else ["@{upstream}"]
+    if upstream_ref in (None, "@{upstream}") and branch and branch != "HEAD":
+        candidates.append(f"origin/{branch}")
+    for cand in candidates:
+        try:
+            base_id = resolve_ref(root, cand)
+            return base_id, head_id, cand, branch or "HEAD"
+        except ValueError:
+            continue
+    raise ValueError("Unable to resolve remote tracking branch; pass an explicit ref to --remote-diff")
+
+
+def detect_local_changes(root, base_commit):
+    fields = iter(git(root, "status", "--porcelain=v1", "-z", "-uall", "--no-renames").split(b"\0"))
+    candidates = set()
+    for entry in fields:
+        if not entry:
+            continue
+        require(len(entry) > 3 and entry[2:3] == b" ", "Unexpected git status entry")
+        xy = entry[:2].decode("ascii", "replace")
+        path = entry[3:].decode("utf-8")
+        if "R" in xy or "C" in xy:
+            orig = next(fields, b"").decode("utf-8")
+            if orig:
+                candidates.add(orig)
+        candidates.add(path)
+    filtered = []
+    for p in sorted(candidates):
+        require(not pack.sensitive(p), "Review potentially sensitive paths before collecting local changes")
+        if pack.path_source(p):
+            filtered.append(p)
+    require(filtered, "No local changes in working tree")
+    left = git_base(root, base_commit, filtered)
+    right = read_paths(root, filtered)
+    items = []
+    for p in filtered:
+        old_b = left.get(p)
+        new_b = right.get(p)
+        if old_b == new_b:
+            continue
+        items.append(key(p if old_b is not None else None, p if new_b is not None else None))
+    require(items, "No local changes in working tree")
+    return items
+
+
 def blobs(root, ids, commits):
     # Validate the commit objects in the same bounded-lifetime batch as the
     # file contents. No checkout, filters, user aliases or per-path commands.
@@ -247,23 +303,36 @@ def simple_plan(features, files):
     return dict(revision=1, modules=groups)
 
 
-def prepare(stage, output, *, commits=None, before_dir=None, base=None):
+def prepare(stage, output, *, commits=None, before_dir=None, base=None,
+            local_changes=False, remote_ref=None):
     # Roots, commits and output are explicit command arguments only.
     output = pack.boundary(output)
-    require(output.parent.name == ".prouse" and pack.valid_path(output.name)
-            and not output.name.startswith(".")
-            and sum(p.casefold() == ".prouse" for p in output.parts) == 1,
-            "Use .prouse/<visible-draft-name> directly below the project")
+    require(sum(p.casefold() == ".prouse" for p in output.parts) == 1,
+            "Use .prouse/<draft> or .prouse/<category>/<draft> directly below the project")
+    root, _, _ = pack.prouse_location(output)
     require(not os.path.lexists(output), "Choose a fresh output directory")
-    root = pack.boundary(output.parent.parent)
+    root = pack.boundary(root)
     pack.check_project(root)
-    require(sum(x is not None for x in (commits, base, before_dir)) == 1, "Select one comparison")
+    require(sum([commits is not None, base is not None, before_dir is not None,
+                 bool(local_changes), remote_ref is not None]) == 1, "Select one comparison")
     spec = json.loads(PrivateDirectory(stage.parent).read(stage.name, limit=pack.MAX_MANIFEST))
     check_fields(spec, "title sourceLabel beforeLabel afterLabel files features plan context decision", "title")
     require(sum(k in spec for k in ("features", "plan", "context")) == 1,
             "Choose features, a full plan or grouping evidence")
     require("decision" not in spec or "context" in spec, "Keep user decisions with grouping evidence")
-    spec.setdefault("sourceLabel", "本地改动")
+    if remote_ref is not None:
+        base_id, head_id, upstream_name, branch_name = resolve_remote_pair(root, remote_ref)
+        commits = [base_id, head_id]
+        spec.setdefault("sourceLabel", f"本地与远程对比 · {branch_name}")
+        spec.setdefault("beforeLabel", f"{upstream_name}@{base_id[:10]}")
+        spec.setdefault("afterLabel", f"{branch_name}@{head_id[:10]}")
+    elif local_changes:
+        base = resolve_ref(root, "HEAD")
+        spec.setdefault("sourceLabel", "本地未提交修改")
+        spec.setdefault("beforeLabel", f"HEAD@{base[:10]}")
+        spec.setdefault("afterLabel", "工作区本地修改")
+    else:
+        spec.setdefault("sourceLabel", "本地改动")
     if commits is not None:
         require(len(commits) == 2, "Expected two commits")
         items, data = revisions(root, commits)
@@ -274,7 +343,10 @@ def prepare(stage, output, *, commits=None, before_dir=None, base=None):
         spec.setdefault("beforeLabel", commits[0])
         spec.setdefault("afterLabel", commits[1])
     else:
-        items = inventory(spec.get("files"))
+        if local_changes and "files" not in spec:
+            items = detect_local_changes(root, base)
+        else:
+            items = inventory(spec.get("files"))
         if base is not None:
             spec.setdefault("beforeLabel", base)
         require(spec.get("beforeLabel"), "Identify the comparison baseline")
@@ -306,13 +378,19 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--commits", nargs=2, metavar=("BASE", "HEAD"))
     mode.add_argument("--worktree", metavar="BASE", dest="base")
+    mode.add_argument("--local-changes", action="store_true",
+                      help="Compare HEAD against uncommitted working-tree changes")
+    mode.add_argument("--remote-diff", nargs="?", const="@{upstream}", metavar="UPSTREAM",
+                      help="Compare remote tracking branch (or origin/<branch>) against HEAD")
     mode.add_argument("--before-dir", type=Path)
     parser.add_argument("--answer", help="Relative reply in the private input folder, for context only")
     args = parser.parse_args()
     require(args.answer is None or pack.valid_path(args.answer), "Supply a relative answer filename")
     args.output = pack.boundary(args.output)
+    _, _, cat_dir = pack.prouse_location(args.output)
     spec, data = prepare(args.input, args.output, commits=args.commits, base=args.base,
-                         before_dir=args.before_dir)
+                         before_dir=args.before_dir, local_changes=args.local_changes,
+                         remote_ref=args.remote_diff)
     if "context" in spec:
         import group
 
@@ -327,11 +405,14 @@ def main():
         require(args.answer is None, "Only unresolved grouping evidence accepts an answer")
         manifest = pack.build(spec, data, args.output)
     basis = args.output / "basis.bin"
-    print(json.dumps(dict(snapshotId=manifest["snapshotId"], files=len(manifest["files"]),
-                          groups=len(manifest["plan"]["modules"]), pendingGroups=pack.pending_count(manifest),
-                          transport="portable" if (args.output / "blobs").is_dir() else "workspace",
-                          manifestBytes=(args.output / "manifest.json").stat().st_size,
-                          basisBytes=basis.stat().st_size if basis.exists() else 0), ensure_ascii=False))
+    summary = dict(snapshotId=manifest["snapshotId"], files=len(manifest["files"]),
+                   groups=len(manifest["plan"]["modules"]), pendingGroups=pack.pending_count(manifest),
+                   transport="portable" if (args.output / "blobs").is_dir() else "workspace",
+                   manifestBytes=(args.output / "manifest.json").stat().st_size,
+                   basisBytes=basis.stat().st_size if basis.exists() else 0)
+    if cat_dir is not None:
+        summary["category"] = cat_dir.name
+    print(json.dumps(summary, ensure_ascii=False))
     return 0
 
 

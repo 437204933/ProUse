@@ -1,6 +1,6 @@
 [package]
 name = "prouse"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -39,6 +39,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 sha2 = "0.10"
 unicode-segmentation = "1"
+ed25519-dalek = { version = "2.1.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3"

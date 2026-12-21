@@ -73,16 +73,7 @@ impl LocalDraft {
             "草稿路径不能包含 .."
         );
         let package = std::path::absolute(package)?;
-        let container = package.parent().context("缺少工作区目录")?;
-        ensure!(
-            container.file_name().is_some_and(|n| n == ".prouse")
-                && package
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.') && relative(n)),
-            "请在原项目的 .prouse 目录中打开轻量草稿"
-        );
-        let root = workspace::container_root(container)?;
+        let (root, _) = workspace::package_location(&package)?;
         let mut plan = self.plan;
         // Lower bound for a valid row, counting only the file ID, one SHA
         // and the fixed field names. Check the exact JSON after normalization.
