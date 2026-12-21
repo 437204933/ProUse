@@ -5,8 +5,8 @@ use anyhow::{Context, Result, ensure};
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path, process::Command};
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
-pub const PAGE: &str = "https://github.com/437204933/ProUse/releases/latest";
-const RELEASES: &str = "https://github.com/437204933/ProUse/releases";
+pub const PAGE: &str = "https://github.com/LvEunjung/ProUse/releases/latest";
+const RELEASES: &str = "https://github.com/LvEunjung/ProUse/releases";
 const APP: &str = "ProUse.app";
 
 pub struct Release {
