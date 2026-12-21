@@ -1,6 +1,7 @@
 //! Read-only source lookup. The version of a changed file always comes from the
 //! selected snapshot side. Unchanged workspace matches are labelled separately.
 use crate::{
+    i18n::tr,
     model::{Snapshot, blob},
     resolve::TsIndex,
     workspace::{Workspace, is_package_path},
@@ -36,9 +37,9 @@ impl Origin {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Self::Before => "旧版",
-            Self::After => "新版",
-            Self::Workspace => "工作区",
+            Self::Before => tr("旧版", "Old"),
+            Self::After => tr("新版", "New"),
+            Self::Workspace => tr("工作区", "Workspace"),
         }
     }
     pub fn at(side: usize) -> Self {
@@ -1171,8 +1172,22 @@ fn parse_reexports(text: &str, path: &str, stop: &AtomicBool) -> Reexports {
         let id = &caps["id"];
         if !matches!(
             id,
-            "class" | "function" | "async" | "abstract" | "interface" | "type" | "enum" | "const"
-                | "let" | "var" | "new" | "true" | "false" | "null" | "undefined" | "void"
+            "class"
+                | "function"
+                | "async"
+                | "abstract"
+                | "interface"
+                | "type"
+                | "enum"
+                | "const"
+                | "let"
+                | "var"
+                | "new"
+                | "true"
+                | "false"
+                | "null"
+                | "undefined"
+                | "void"
         ) {
             out.default_ident = Some((id.to_owned(), line_number_at(&clean, caps.get(0).unwrap().start())));
             break;
@@ -1292,7 +1307,12 @@ fn find_multiline_methods(clean: &str, source: &Source, name: &str) -> Vec<Locat
     out
 }
 
-fn find_member_or_prop(clean_or_view: &str, source: &Source, name: &str, stop: &AtomicBool) -> Option<Location> {
+fn find_member_or_prop(
+    clean_or_view: &str,
+    source: &Source,
+    name: &str,
+    stop: &AtomicBool,
+) -> Option<Location> {
     let clean = mask_literals(clean_or_view, &source.path, stop);
     if let Some(hit) = find_multiline_methods(&clean, source, name).into_iter().next() {
         return Some(hit);

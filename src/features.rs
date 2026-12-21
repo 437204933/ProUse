@@ -3,6 +3,7 @@
 use crate::{
     model::{Ids, Module, Plan},
     scope::Scope,
+    trf,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -204,7 +205,7 @@ pub fn features(plan: &Plan, scope: &Scope) -> Vec<FeatureView> {
             } else if summary.chars().any(char::is_alphanumeric) {
                 concise(summary.trim_end_matches('。'), 28)
             } else {
-                format!("功能点 {}", pos + 1)
+                trf!("功能点 {}", "Feature {}", pos + 1)
             };
             output.push(FeatureView {
                 title,

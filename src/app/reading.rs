@@ -19,7 +19,7 @@ impl Reader {
         cx: &mut Context<Self>,
     ) {
         let Some(f) = self.snap().file(id).cloned() else {
-            self.toast("文件不在快照中", cx);
+            self.toast(tr("文件不在快照中", "File is not in the snapshot"), cx);
             return;
         };
         if self.session().mode == Mode::Draft || !self.scope().includes(id) {
@@ -32,7 +32,13 @@ impl Reader {
                 .group(module)
                 .is_some_and(|m| m.contains(id))
         {
-            self.toast("文件归属已变化，请返回概览", cx);
+            self.toast(
+                tr(
+                    "文件归属已变化，请返回概览",
+                    "File ownership changed. Go back to the overview",
+                ),
+                cx,
+            );
             return;
         }
         self.browse.clear();
@@ -44,7 +50,13 @@ impl Reader {
             if let Some((side, line)) = target
                 && !view.update(cx, |v, cx| v.goto(side, line, cx))
             {
-                self.toast("定位已失效，文件仍保持打开", cx);
+                self.toast(
+                    tr(
+                        "定位已失效，文件仍保持打开",
+                        "The location is stale; the file stays open",
+                    ),
+                    cx,
+                );
             }
             return;
         }
@@ -83,7 +95,13 @@ impl Reader {
                         let font = v.session().font as f32;
                         let dark = v.session().dark;
                         if target.is_some_and(|(s, line)| diff.locate(s, line).is_none()) {
-                            v.toast("定位已失效，已打开完整文件", cx);
+                            v.toast(
+                                tr(
+                                    "定位已失效，已打开完整文件",
+                                    "The location is stale; opened the full file",
+                                ),
+                                cx,
+                            );
                         }
                         let view =
                             cx.new(|cx| CodeView::new(diff, paths, saved, target, font, dark, cx));
@@ -264,7 +282,7 @@ impl Reader {
     pub(super) fn exit_zen_button(&self, cx: &Context<Self>) -> Stateful<Div> {
         self.btn(
             "exit-zen",
-            "退出禅模式  ⌘⇧↩",
+            tr("退出禅模式  ⌘⇧↩", "Exit Zen  ⌘⇧↩"),
             Kind::On,
             cx,
             |v, _, cx| v.toggle_zen(cx),
@@ -290,7 +308,7 @@ impl Reader {
                     .gap_1()
                     .flex_none()
                     .h(px(40.))
-                    .child(strong("功能点", p.weak, 12.))
+                    .child(strong(tr("功能点", "Features"), p.weak, 12.))
                     .child(spacer())
                     .when(!self.importance.is_empty(), |el| {
                         el.child(self.btn(
@@ -312,8 +330,11 @@ impl Reader {
                             .hover(move |s| s.bg(p.raised))
                             .child(explorer::glyph(explorer::Glyph::CollapseLeft, p.weak))
                             .tooltip(|w, cx| {
-                                gpui_component::tooltip::Tooltip::new("收起功能点  ⌘B")
-                                    .build(w, cx)
+                                gpui_component::tooltip::Tooltip::new(tr(
+                                    "收起功能点  ⌘B",
+                                    "Hide features  ⌘B",
+                                ))
+                                .build(w, cx)
                             })
                             .on_click(cx.listener(|v, _, w, cx| {
                                 v.focus.focus(w);
@@ -334,7 +355,7 @@ impl Reader {
                     .when(!flat, |e| e.hover(move |s| s.bg(p.raised)))
                     .cursor_pointer()
                     .child(strong(
-                        "全部文件",
+                        tr("全部文件", "All files"),
                         if flat { p.accent } else { p.text },
                         14.,
                     ))
@@ -351,7 +372,7 @@ impl Reader {
             }
             return bar.child(self.btn(
                 "to-plan",
-                "返回方案预览",
+                tr("返回方案预览", "Back to Plan Preview"),
                 Kind::Link,
                 cx,
                 |v, w, cx| v.switch(w, cx, Session::adjust),
@@ -434,15 +455,22 @@ impl Reader {
             .gap_3();
         if self.all_filtered() {
             return inner
-                .child(strong("没有功能文件", p.text, 21.))
+                .child(strong(tr("没有功能文件", "No feature files"), p.text, 21.))
                 .child(label(
-                    "这次改动仅包含测试或文档，已读状态保持不变。",
+                    tr(
+                        "这次改动仅包含测试或文档，已读状态保持不变。",
+                        "This change only contains tests or docs. Read state is unchanged.",
+                    ),
                     p.weak,
                     14.,
                 ))
                 .child(row().child(self.btn(
                     "show-all",
-                    format!("查看全部 {} 个文件", self.scope().count()),
+                    trf!(
+                        "查看全部 {} 个文件",
+                        "View all {} file(s)",
+                        self.scope().count()
+                    ),
                     Kind::Primary,
                     cx,
                     |v, _, cx| v.toggle_scope(cx),
@@ -453,14 +481,23 @@ impl Reader {
             let heading = if folder_mode {
                 self.snap().manifest.title.clone()
             } else {
-                "全部文件".into()
+                tr("全部文件", "All files").into()
             };
             let description = if folder_mode {
-                "从右侧文件树打开源码。单击变量预览定义，双击或 ⌘ 点击跨文件跳转，按 ⌘⇧F 搜索整个工作区。"
+                tr(
+                    "从右侧文件树打开源码。单击变量预览定义，双击或 ⌘ 点击跨文件跳转，按 ⌘⇧F 搜索整个工作区。",
+                    "Open source from the file tree on the right. Click a symbol to peek its definition, double-click or ⌘-click to jump across files, and press ⌘⇧F to search the whole workspace.",
+                )
             } else if self.browse.catalog.workspace.is_some() {
-                "从右侧打开文件。改动文件可对比新旧版本，其他文件直接预览工作区源码。"
+                tr(
+                    "从右侧打开文件。改动文件可对比新旧版本，其他文件直接预览工作区源码。",
+                    "Open a file on the right. Changed files show an old/new comparison; other files preview workspace source.",
+                )
             } else {
-                "从右侧选择改动文件，或关联项目查看完整工作区。"
+                tr(
+                    "从右侧选择改动文件，或关联项目查看完整工作区。",
+                    "Choose a changed file on the right, or bind a project to see the whole workspace.",
+                )
             };
             return inner
                 .child(
@@ -473,7 +510,7 @@ impl Reader {
                 .when(folder_mode, |el| {
                     el.child(
                         label(
-                            "如需按功能评审改动，可在 Agent 对话中运行 $prouse 生成 .prouse/ 草稿。",
+                            tr("如需按功能评审改动，可在 Agent 对话中运行 $prouse 生成 .prouse/ 草稿。", "To review changes by feature, run $prouse in an Agent chat to generate a .prouse/ draft."),
                             p.faint,
                             13.,
                         )
@@ -483,7 +520,7 @@ impl Reader {
                 .when(self.session().workspace.is_none(), |el| {
                     el.child(row().child(self.btn(
                         "connect-all",
-                        "关联工作区",
+                        tr("关联工作区", "Bind Workspace"),
                         Kind::Link,
                         cx,
                         |v, _, cx| v.bind_workspace(cx),
@@ -564,7 +601,7 @@ impl Reader {
                         .child(
                             label(
                                 if ids.len() > 1 {
-                                    format!("{} 个文件  ›", ids.len())
+                                    trf!("{} 个文件  ›", "{} file(s)  ›", ids.len())
                                 } else {
                                     "›".into()
                                 },
@@ -591,7 +628,7 @@ impl Reader {
                     row()
                         .mt_3()
                         .gap_2()
-                        .child(strong("检查点", p.text, 16.))
+                        .child(strong(tr("检查点", "Checkpoints"), p.text, 16.))
                         .child(label(number.to_string(), p.weak, 13.)),
                 )
                 .child(checks);
@@ -600,9 +637,16 @@ impl Reader {
         if extra > 0 {
             content = content.child(label(
                 if number > 0 {
-                    format!("还有 {extra} 个改动文件可从右侧打开。")
+                    trf!(
+                        "还有 {extra} 个改动文件可从右侧打开。",
+                        "{extra} more changed file(s) can be opened on the right."
+                    )
                 } else {
-                    "从右侧选择文件开始对比。".into()
+                    tr(
+                        "从右侧选择文件开始对比。",
+                        "Choose a file on the right to start comparing.",
+                    )
+                    .into()
                 },
                 p.weak,
                 13.,
@@ -622,7 +666,7 @@ impl Reader {
         let p = self.p;
         let s = self.session();
         let Some(f) = self.snap().file(id) else {
-            return col().child("找不到该文件");
+            return col().child(tr("找不到该文件", "File not found"));
         };
         let paths = if f.kind == "renamed" {
             format!("{} → {}", f.old_path.as_deref().unwrap_or(""), f.path())
@@ -630,7 +674,7 @@ impl Reader {
             f.path().to_string()
         };
         let key = s.key().to_string();
-        let path_hint = format!("{paths}  ·  点击复制");
+        let path_hint = trf!("{paths}  ·  点击复制", "{paths}  ·  click to copy");
         let read = s.read_file_ids.contains(id);
         let (a, b) = (id.to_string(), id.to_string());
         let top = row()
@@ -640,12 +684,18 @@ impl Reader {
             .gap_2()
             .border_b_1()
             .border_color(p.line)
-            .child(self.btn("overview", "‹ 概览", Kind::Quiet, cx, |v, _, cx| {
-                v.reset_pane(cx);
-                v.explorer.reset();
-                v.nav = None;
-                v.persist(cx);
-            }))
+            .child(self.btn(
+                "overview",
+                tr("‹ 概览", "‹ Overview"),
+                Kind::Quiet,
+                cx,
+                |v, _, cx| {
+                    v.reset_pane(cx);
+                    v.explorer.reset();
+                    v.nav = None;
+                    v.persist(cx);
+                },
+            ))
             .child(
                 strong(
                     truncate_path(&paths, if self.short { 26 } else { 54 }),
@@ -661,13 +711,17 @@ impl Reader {
                 })
                 .on_click(cx.listener(move |v, _, _, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(paths.clone()));
-                    v.toast("已复制完整相对路径", cx);
+                    v.toast(tr("已复制完整相对路径", "Full relative path copied"), cx);
                 })),
             )
             .child(badge(f.status(), p.weak))
             .child(self.btn(
                 "read",
-                if read { "✓ 已读" } else { "标为已读" },
+                if read {
+                    tr("✓ 已读", "✓ Read")
+                } else {
+                    tr("标为已读", "Mark Read")
+                },
                 if read { Kind::On } else { Kind::Quiet },
                 cx,
                 move |v, _, cx| v.toggle_one(&a, cx),
@@ -694,7 +748,7 @@ impl Reader {
         match &self.pane {
             Pane::Overview => panel,
             Pane::Loading => panel.child(row().flex_1().justify_center().child(label(
-                "正在加载当前文件…",
+                tr("正在加载当前文件…", "Loading the current file…"),
                 p.weak,
                 14.,
             ))),
@@ -712,9 +766,9 @@ impl Reader {
                     .flex_1()
                     .p_5()
                     .gap_4()
-                    .child(strong("当前文件无法读取", p.danger, 16.))
+                    .child(strong(tr("当前文件无法读取", "Cannot read the current file"), p.danger, 16.))
                     .child(label(
-                        format!("{err}。请重新打开完整阅读包，或让 Agent 重新获取该快照。"),
+                        trf!("{err}。请重新打开完整阅读包，或让 Agent 重新获取该快照。", "{err}. Reopen the full review package, or ask your Agent to fetch this snapshot again."),
                         p.weak,
                         14.,
                     ))
@@ -723,14 +777,14 @@ impl Reader {
                             .gap_2()
                             .child(self.btn(
                                 "retry-file",
-                                "重试",
+                                tr("重试", "Retry"),
                                 Kind::Primary,
                                 cx,
                                 move |v, _, cx| v.open_file(&key, &b, None, cx),
                             ))
                             .child(self.btn(
                                 "repair",
-                                "重新打开包",
+                                tr("重新打开包", "Reopen Package"),
                                 Kind::Normal,
                                 cx,
                                 |v, _, cx| v.choose(cx),
@@ -741,17 +795,16 @@ impl Reader {
                 let metadata = |side: usize| {
                     let name = f.paths()[side]
                         .clone()
-                        .unwrap_or_else(|| "此侧不存在".into());
+                        .unwrap_or_else(|| tr("此侧不存在", "Not present on this side").into());
                     let detail = self
                         .snap()
                         .meta(id, side)
                         .map(|info| {
-                            format!(
-                                "{} · {} 字节",
+                            trf!("{} · {} 字节", "{} · {} bytes",
                                 if info.lines.is_none() {
-                                    "二进制或无法解码"
+                                    tr("二进制或无法解码", "Binary or undecodable")
                                 } else {
-                                    "UTF-8 文本"
+                                    tr("UTF-8 文本", "UTF-8 text")
                                 },
                                 info.size
                             )
@@ -762,7 +815,7 @@ impl Reader {
                         .p_4()
                         .gap_2()
                         .child(strong(
-                            if side == 0 { "变更前" } else { "变更后" },
+                            if side == 0 { tr("变更前", "Before") } else { tr("变更后", "After") },
                             p.weak,
                             14.,
                         ))
@@ -773,7 +826,7 @@ impl Reader {
                     col()
                         .p_5()
                         .gap_4()
-                        .child(strong("二进制或无法解码，保留两侧元数据", p.text, 16.))
+                        .child(strong(tr("二进制或无法解码，保留两侧元数据", "Binary or undecodable; metadata for both sides is kept"), p.text, 16.))
                         .child(
                             row()
                                 .rounded_lg()
@@ -783,9 +836,9 @@ impl Reader {
                         )
                         .child(label(
                             if f.before_ref == f.after_ref {
-                                "内容未变"
+                                tr("内容未变", "Content unchanged")
                             } else {
-                                "两侧内容不同，无法按文本逐行比较。"
+                                tr("两侧内容不同，无法按文本逐行比较。", "The two sides differ and cannot be compared line by line as text.")
                             },
                             p.weak,
                             14.,
@@ -804,9 +857,9 @@ impl Reader {
                                 self.btn(
                                     "review-complete",
                                     if all_read {
-                                        "✓ 全部已阅读"
+                                        tr("✓ 全部已阅读", "✓ All read")
                                     } else {
-                                        "已阅读完成"
+                                        tr("已阅读完成", "Done reading")
                                     },
                                     if all_read { Kind::On } else { Kind::Primary },
                                     cx,

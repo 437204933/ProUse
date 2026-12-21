@@ -8,6 +8,7 @@ pub mod scope;
 pub mod session;
 
 pub mod features;
+pub mod i18n;
 pub mod integrations;
 mod local;
 pub mod navigation;

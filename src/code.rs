@@ -1,7 +1,9 @@
 //! One immutable document pair. The code cells are styled labels, never editors.
 use crate::{
     compare::{Comparison, Row},
+    i18n::tr,
     navigation::{Link, Location, Origin, Source, token_at},
+    trf,
     ui::*,
 };
 use gpui::{prelude::*, *};
@@ -1207,9 +1209,9 @@ impl Render for CodeView {
             .border_color(p.line)
             .children((0..2).map(|s| {
                 let name = self.paths[s].as_deref().unwrap_or(if s == 0 {
-                    "无旧版"
+                    tr("无旧版", "No old version")
                 } else {
-                    "无新版"
+                    tr("无新版", "No new version")
                 });
                 let view = cx.entity().downgrade();
                 row()
@@ -1221,7 +1223,11 @@ impl Render for CodeView {
                     .gap_2()
                     .child(
                         strong(
-                            if s == 0 { "旧" } else { "新" },
+                            if s == 0 {
+                                tr("旧", "Old")
+                            } else {
+                                tr("新", "New")
+                            },
                             if s == 0 { p.danger } else { p.good },
                             12.,
                         )
@@ -1233,11 +1239,12 @@ impl Render for CodeView {
                             .hover(move |s| s.bg(p.raised))
                             .child(
                                 label(
-                                    format!(
+                                    trf!(
                                         "{} 行{}",
+                                        "{} lines{}",
                                         d.text[s].len(),
                                         if !d.text[s].is_empty() && !d.final_lf[s] {
-                                            " · 无末尾换行"
+                                            tr(" · 无末尾换行", " · no trailing newline")
                                         } else {
                                             ""
                                         }
@@ -1292,7 +1299,7 @@ impl Render for CodeView {
             row()
                 .flex_1()
                 .justify_center()
-                .child(label("空文件", p.weak, 14.))
+                .child(label(tr("空文件", "Empty file"), p.weak, 14.))
                 .into_any_element()
         } else {
             let list = uniform_list("comparison", row_count, move |range, _, _| {
@@ -1540,16 +1547,18 @@ impl Render for CodeView {
                 .child(
                     label(
                         if count == 0 {
-                            "内容一致".into()
+                            tr("内容一致", "Identical").into()
                         } else {
-                            format!("变更 {} / {}", index.max(1), count)
+                            trf!("变更 {} / {}", "Change {} / {}", index.max(1), count)
                         },
                         p.weak,
                         12.,
                     )
                     .flex_none(),
                 )
-                .when(d.simplified, |s| s.child(badge("粗略对齐", p.warn)));
+                .when(d.simplified, |s| {
+                    s.child(badge(tr("粗略对齐", "Rough alignment"), p.warn))
+                });
             for (id, title, next) in [("previous", "↑", false), ("next", "↓", true)] {
                 let to = d.adjacent(self.anchor, next);
                 footer = footer.child(
@@ -1579,9 +1588,9 @@ impl Render for CodeView {
                     button(
                         "review-complete",
                         if all_read {
-                            "✓ 全部已阅读"
+                            tr("✓ 全部已阅读", "✓ All read")
                         } else {
-                            "已阅读完成"
+                            tr("已阅读完成", "Done reading")
                         },
                         if all_read { Kind::On } else { Kind::Primary },
                         p,
@@ -1597,7 +1606,11 @@ impl Render for CodeView {
             footer = footer.child(
                 button(
                     "col-start",
-                    format!("↤  回行首 · 列 {}", self.column + 1),
+                    trf!(
+                        "↤  回行首 · 列 {}",
+                        "↤  Line start · col {}",
+                        self.column + 1
+                    ),
                     Kind::Link,
                     p,
                     cx.listener(|v, _, _, cx| v.horizontal(isize::MIN, cx)),
@@ -1607,9 +1620,16 @@ impl Render for CodeView {
             );
         } else {
             footer = footer.child(
-                label("单击选中高亮 · ⌘悬停预览 · ⌘点击跳转", p.faint, 11.)
-                    .min_w_0()
-                    .truncate(),
+                label(
+                    tr(
+                        "单击选中高亮 · ⌘悬停预览 · ⌘点击跳转",
+                        "Click to highlight · ⌘-hover to peek · ⌘-click to jump",
+                    ),
+                    p.faint,
+                    11.,
+                )
+                .min_w_0()
+                .truncate(),
             );
         }
         col()

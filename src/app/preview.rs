@@ -54,7 +54,7 @@ impl Reader {
                 .child(
                     strong(
                         if m.title.trim().is_empty() {
-                            "未命名".into()
+                            tr("未命名", "Untitled").into()
                         } else {
                             m.title.clone()
                         },
@@ -104,7 +104,7 @@ impl Reader {
                     .child(
                         label(
                             if m.purpose.is_empty() {
-                                "待补充阅读目的".into()
+                                tr("待补充阅读目的", "Purpose not provided").into()
                             } else {
                                 m.purpose.clone()
                             },
@@ -117,10 +117,15 @@ impl Reader {
                     )
                     .child(
                         label(
-                            format!(
+                            trf!(
                                 "{} 文件 · {shared} 共享{}",
+                                "{} files · {shared} shared{}",
                                 ids.len(),
-                                if incomplete { " · 待补充" } else { "" }
+                                if incomplete {
+                                    tr(" · 待补充", " · incomplete")
+                                } else {
+                                    ""
+                                }
                             ),
                             p.faint,
                             12.,
@@ -139,14 +144,14 @@ impl Reader {
                 col()
                     .gap_2()
                     .p_3()
-                    .child(strong("按文件阅读", p.text, 15.))
+                    .child(strong(tr("按文件阅读", "Read by File"), p.text, 15.))
                     .child(label(
-                        "已按你的选择保留一份文件清单。确认后可逐个查看完整变更。",
+                        tr("已按你的选择保留一份文件清单。确认后可逐个查看完整变更。", "A file list was kept as you chose. After confirming, you can view each full change."),
                         p.weak,
                         13.,
                     ))
                     .when(editable, |el| {
-                        el.child(label("也可以先新建模块，调整文件归属。", p.weak, 13.))
+                        el.child(label(tr("也可以先新建模块，调整文件归属。", "You can also create a module first and adjust file ownership."), p.weak, 13.))
                     }),
             );
         }
@@ -163,18 +168,22 @@ impl Reader {
                     .flex_none()
                     .px_4()
                     .py_3()
-                    .child(strong(format!("功能模块  {}", groups.count()), p.weak, 13.))
+                    .child(strong(
+                        trf!("功能模块  {}", "Modules  {}", groups.count()),
+                        p.weak,
+                        13.,
+                    ))
                     .child(spacer())
                     .child(self.btn(
                         "missing",
                         format!(
                             "{} {}",
                             if !flat {
-                                "待归类"
+                                tr("待归类", "Unassigned")
                             } else if editable {
-                                "全部文件"
+                                tr("全部文件", "All files")
                             } else {
-                                "功能文件"
+                                tr("功能文件", "Feature files")
                             },
                             c.missing.len()
                         ),
@@ -196,10 +205,17 @@ impl Reader {
                         .p_3()
                         .border_t_1()
                         .border_color(p.line)
-                        .child(label("只筛选阅读内容，确认时保留完整分组。", p.weak, 12.))
+                        .child(label(
+                            tr(
+                                "只筛选阅读内容，确认时保留完整分组。",
+                                "Filters what you read only; the full grouping is kept on confirm.",
+                            ),
+                            p.weak,
+                            12.,
+                        ))
                         .child(self.btn(
                             "edit-all",
-                            "显示全部文件以编辑",
+                            tr("显示全部文件以编辑", "Show All Files to Edit"),
                             Kind::Normal,
                             cx,
                             |v, _, cx| v.toggle_scope(cx),
@@ -216,11 +232,18 @@ impl Reader {
                         .border_color(p.line)
                         .child(
                             row()
-                                .child(label("选择模块后归入同一功能", p.faint, 12.))
+                                .child(label(
+                                    tr(
+                                        "选择模块后归入同一功能",
+                                        "Select modules to group into one feature",
+                                    ),
+                                    p.faint,
+                                    12.,
+                                ))
                                 .child(spacer())
                                 .child(self.btn(
                                     "feature-editor",
-                                    "归入功能",
+                                    tr("归入功能", "Group into Feature"),
                                     if count > 0 {
                                         Kind::Link
                                     } else {
@@ -235,14 +258,14 @@ impl Reader {
                                 .gap_2()
                                 .child(self.btn(
                                     "new",
-                                    "＋ 新建",
+                                    tr("＋ 新建", "＋ New"),
                                     Kind::Normal,
                                     cx,
                                     |v, w, cx| v.form(FormMode::New, w, cx),
                                 ))
                                 .child(self.btn(
                                     "merge",
-                                    format!("合并 ({count})"),
+                                    trf!("合并 ({count})", "Merge ({count})"),
                                     if count > 1 {
                                         Kind::Normal
                                     } else {
@@ -254,7 +277,7 @@ impl Reader {
                                 .child(spacer())
                                 .child(self.btn(
                                     "reset",
-                                    "恢复草案",
+                                    tr("恢复草案", "Restore Draft"),
                                     Kind::Quiet,
                                     cx,
                                     |v, _, _| v.dialog(Dialog::Reset),
@@ -287,7 +310,11 @@ impl Reader {
             .flex_none()
             .child(self.btn(
                 "select-all",
-                if all { "取消全选" } else { "全选可见" },
+                if all {
+                    tr("取消全选", "Deselect All")
+                } else {
+                    tr("全选可见", "Select Visible")
+                },
                 Kind::Quiet,
                 cx,
                 move |v, _, _| {
@@ -298,14 +325,18 @@ impl Reader {
                     }
                 },
             ))
-            .child(label(format!("已选 {n} / {}", ids.len()), p.weak, 12.))
+            .child(label(
+                trf!("已选 {n} / {}", "Selected {n} / {}", ids.len()),
+                p.weak,
+                12.,
+            ))
             .child(spacer())
             .child(self.btn(
                 "move",
                 if missing {
-                    "分配到…"
+                    tr("分配到…", "Assign to…")
                 } else {
-                    "移动到…"
+                    tr("移动到…", "Move to…")
                 },
                 choose,
                 cx,
@@ -313,15 +344,23 @@ impl Reader {
             ));
         if !missing {
             bar = bar
-                .child(self.btn("share", "增加共享", choose, cx, |v, _, _| {
-                    v.transfer(Transfer::Share)
-                }))
-                .child(self.btn("split", "拆分…", choose, cx, |v, w, cx| {
-                    v.form(FormMode::Split, w, cx)
-                }))
+                .child(self.btn(
+                    "share",
+                    tr("增加共享", "Add Shared"),
+                    choose,
+                    cx,
+                    |v, _, _| v.transfer(Transfer::Share),
+                ))
+                .child(self.btn(
+                    "split",
+                    tr("拆分…", "Split…"),
+                    choose,
+                    cx,
+                    |v, w, cx| v.form(FormMode::Split, w, cx),
+                ))
                 .child(self.btn(
                     "remove",
-                    "移除归属",
+                    tr("移除归属", "Remove Ownership"),
                     if n > 0 { Kind::Danger } else { Kind::Disabled },
                     cx,
                     |v, _, _| v.transfer(Transfer::Remove),
@@ -335,18 +374,22 @@ impl Reader {
             .when(editable, |el| el.child(bar.px_2().py_2().bg(p.panel)))
             .when(!editable, |el| {
                 el.child(
-                    strong(format!("功能文件  {}", files.len()), p.weak, 13.)
-                        .px_3()
-                        .py_2(),
+                    strong(
+                        trf!("功能文件  {}", "Feature files  {}", files.len()),
+                        p.weak,
+                        13.,
+                    )
+                    .px_3()
+                    .py_2(),
                 )
             })
             .when(files.is_empty(), |el| {
                 el.child(
                     label(
                         if ids.is_empty() {
-                            "这里没有文件"
+                            tr("这里没有文件", "No files here")
                         } else {
-                            "当前模块没有匹配的文件"
+                            tr("当前模块没有匹配的文件", "No matching files in this module")
                         },
                         p.weak,
                         13.,
@@ -386,25 +429,31 @@ impl Reader {
                             .child(strong(f.path().to_owned(), p.text, 13.))
                             .when(f.kind == "renamed", |el| {
                                 el.child(label(
-                                    format!("原路径  {}", f.old_path.as_deref().unwrap_or("")),
+                                    trf!(
+                                        "原路径  {}",
+                                        "Old path  {}",
+                                        f.old_path.as_deref().unwrap_or("")
+                                    ),
                                     p.weak,
                                     12.,
                                 ))
                             }),
                     )
                     .child(label(f.status(), p.weak, 12.).flex_none())
-                    .when(c.is_shared(&f.id), |el| el.child(badge("共享", p.shared)))
+                    .when(c.is_shared(&f.id), |el| {
+                        el.child(badge(tr("共享", "Shared"), p.shared))
+                    })
                     .when(editable && !missing, |el| {
                         el.child(self.btn(
                             ("owners", i),
-                            "归属",
+                            tr("归属", "Ownership"),
                             Kind::Link,
                             cx,
                             move |v, w, cx| v.owners(&owners, w, cx),
                         ))
                         .child(self.btn(
                             ("focus", i),
-                            "＋ 核查点",
+                            tr("＋ 核查点", "＋ Checkpoint"),
                             Kind::Quiet,
                             cx,
                             move |v, w, cx| v.focus_form(&focus, None, w, cx),
@@ -442,19 +491,21 @@ impl Reader {
                         .gap_2()
                         .child(strong(m.title.clone(), p.text, 21.).truncate())
                         .child(level(p, &m.importance))
-                        .when(m.missing(), |el| el.child(badge("待补充", p.warn)))
+                        .when(m.missing(), |el| {
+                            el.child(badge(tr("待补充", "Incomplete"), p.warn))
+                        })
                         .child(spacer())
                         .when(editable, |el| {
                             el.child(self.btn(
                                 "edit",
-                                "编辑模块",
+                                tr("编辑模块", "Edit Module"),
                                 Kind::Normal,
                                 cx,
                                 |v, w, cx| v.form(FormMode::Edit, w, cx),
                             ))
                             .child(self.btn(
                                 "delete-group",
-                                "移除模块",
+                                tr("移除模块", "Remove Module"),
                                 Kind::Quiet,
                                 cx,
                                 |v, _, _| v.dialog(Dialog::DeleteGroup),
@@ -468,7 +519,7 @@ impl Reader {
                         .child(
                             label(
                                 if m.purpose.is_empty() {
-                                    "待补充目的".into()
+                                    tr("待补充目的", "Purpose not provided").into()
                                 } else {
                                     m.purpose.clone()
                                 },
@@ -478,15 +529,20 @@ impl Reader {
                             .line_height(px(22.)),
                         )
                         .child(
-                            label(format!("范围   {}", m.scope), p.weak, 13.).line_height(px(20.)),
+                            label(trf!("范围   {}", "Scope   {}", m.scope), p.weak, 13.)
+                                .line_height(px(20.)),
                         )
                         .child(
-                            label(format!("重要性理由   {}", m.reason), p.weak, 13.)
-                                .line_height(px(20.)),
+                            label(
+                                trf!("重要性理由   {}", "Importance rationale   {}", m.reason),
+                                p.weak,
+                                13.,
+                            )
+                            .line_height(px(20.)),
                         ),
                 )
                 .child(self.draft_files(&m.file_ids, c, cx))
-                .child(strong("核查点", p.text, 15.).flex_none());
+                .child(strong(tr("核查点", "Checkpoints"), p.text, 15.).flex_none());
             let focus = m
                 .focus
                 .iter()
@@ -496,9 +552,9 @@ impl Reader {
                 body = body.child(
                     label(
                         if editable {
-                            "待补充 · 可在文件行添加核查点，不影响开始阅读。"
+                            tr("待补充 · 可在文件行添加核查点，不影响开始阅读。", "Incomplete · add checkpoints from a file row; you can still start reading.")
                         } else {
-                            "当前功能文件没有核查点，可确认后从文件树阅读。"
+                            tr("当前功能文件没有核查点，可确认后从文件树阅读。", "No checkpoints for the current feature files. Confirm, then read from the file tree.")
                         },
                         p.weak,
                         13.,
@@ -529,20 +585,22 @@ impl Reader {
                         .when(editable, |el| {
                             el.child(self.btn(
                                 ("edit-hint", i),
-                                "修改",
+                                tr("修改", "Edit"),
                                 Kind::Link,
                                 cx,
                                 move |v, w, cx| v.focus_form(&id, Some(&edit_key), w, cx),
                             ))
                             .child(self.btn(
                                 ("delete-hint", i),
-                                "删除",
+                                tr("删除", "Delete"),
                                 Kind::Quiet,
                                 cx,
                                 move |v, _, cx| {
                                     let m = v.session().selected.clone();
                                     v.edit(cx, |p| {
-                                        let group = p.group_mut(&m).context("找不到该模块")?;
+                                        let group = p
+                                            .group_mut(&m)
+                                            .context(tr("找不到该模块", "Module not found"))?;
                                         group.remove_check(&delete_key)
                                     });
                                 },
@@ -552,13 +610,13 @@ impl Reader {
             }
         } else if s.draft.prefer_flat && s.draft.modules.is_empty() {
             body = body
-                .child(strong("文件清单", p.text, 21.).flex_none())
+                .child(strong(tr("文件清单", "File List"), p.text, 21.).flex_none())
                 .child(
                     label(
                         if editable {
-                            "每个文件仅列一次。确认前可以检查范围或新建分组。"
+                            tr("每个文件仅列一次。确认前可以检查范围或新建分组。", "Each file is listed once. Before confirming, check the scope or create a module.")
                         } else {
-                            "每个功能文件仅列一次，可直接按文件阅读。"
+                            tr("每个功能文件仅列一次，可直接按文件阅读。", "Each feature file is listed once. You can read by file right away.")
                         },
                         p.weak,
                         14.,
@@ -568,13 +626,13 @@ impl Reader {
                 .child(self.draft_files(&self.snap().sorted, c, cx));
         } else {
             body = body
-                .child(strong("待归类", p.text, 21.).flex_none())
+                .child(strong(tr("待归类", "Unassigned"), p.text, 21.).flex_none())
                 .child(
                     label(
                         if editable {
-                            "选中文件后分配到已有模块，或先新建模块。也可直接按文件阅读。"
+                            tr("选中文件后分配到已有模块，或先新建模块。也可直接按文件阅读。", "Select files to assign to an existing module, or create a module first. You can also read by file.")
                         } else {
-                            "显示全部文件后可调整归属，也可直接按文件阅读。"
+                            tr("显示全部文件后可调整归属，也可直接按文件阅读。", "Show all files to adjust ownership, or read by file.")
                         },
                         p.weak,
                         14.,
@@ -605,13 +663,17 @@ impl Reader {
                 row()
                     .gap_3()
                     .mb_3()
-                    .child(strong("方案预览", p.text, 23.))
-                    .child(label(format!("{} 个功能点", list.len()), p.weak, 13.))
+                    .child(strong(tr("方案预览", "Plan Preview"), p.text, 23.))
+                    .child(label(
+                        trf!("{} 个功能点", "{} feature(s)", list.len()),
+                        p.weak,
+                        13.,
+                    ))
                     .child(spacer())
                     .when(!s.draft.open_questions.is_empty(), |el| {
                         el.child(self.btn(
                             "questions",
-                            "待确认事项",
+                            tr("待确认事项", "Open Questions"),
                             Kind::Link,
                             cx,
                             |v, _, _| v.dialog(Dialog::Sources),
@@ -654,9 +716,9 @@ impl Reader {
             content = content.child(
                 label(
                     if flat {
-                        "此草案未拆分功能，可直接开始阅读。"
+                        tr("此草案未拆分功能，可直接开始阅读。", "This draft is not split into features. You can start reading right away.")
                     } else {
-                        "方案还有待补充的内容。可以调整方案或直接按文件阅读。"
+                        tr("方案还有待补充的内容。可以调整方案或直接按文件阅读。", "The plan still has gaps. Edit the plan or read by file.")
                     },
                     p.weak,
                     14.,
@@ -689,7 +751,7 @@ impl Reader {
                             .gap_3()
                             .child(self.btn(
                                 "editor",
-                                "调整方案",
+                                tr("调整方案", "Edit Plan"),
                                 Kind::Quiet,
                                 cx,
                                 |v, _, _| v.editing = true,
@@ -697,7 +759,7 @@ impl Reader {
                             .when(s.cancel_available(), |el| {
                                 el.child(self.btn(
                                     "cancel-edit",
-                                    "取消调整",
+                                    tr("取消调整", "Cancel Editing"),
                                     Kind::Quiet,
                                     cx,
                                     |v, w, cx| v.switch(w, cx, Session::cancel),
@@ -706,7 +768,7 @@ impl Reader {
                             .child(spacer())
                             .child(self.btn(
                                 "flat",
-                                "按文件阅读",
+                                tr("按文件阅读", "Read by File"),
                                 if ready { Kind::Quiet } else { Kind::Primary },
                                 cx,
                                 |v, w, cx| v.switch(w, cx, Session::flat),
@@ -714,7 +776,7 @@ impl Reader {
                             .when(ready, |el| {
                                 el.child(self.btn(
                                     "confirm",
-                                    "开始阅读",
+                                    tr("开始阅读", "Start Reading"),
                                     Kind::Primary,
                                     cx,
                                     |v, w, cx| v.confirm(w, cx),
@@ -746,9 +808,13 @@ impl Reader {
             .border_color(p.line)
             .child(strong(
                 if flat {
-                    format!("已收录 {total} 个文件")
+                    trf!("已收录 {total} 个文件", "{total} file(s) included")
                 } else {
-                    format!("已覆盖 {} / {total}", c.owners.len())
+                    trf!(
+                        "已覆盖 {} / {total}",
+                        "Covered {} / {total}",
+                        c.owners.len()
+                    )
                 },
                 if flat || c.missing.is_empty() {
                     p.good
@@ -759,10 +825,11 @@ impl Reader {
             ))
             .child(label(
                 if flat {
-                    "保留文件列表 · 暂不拆分".into()
+                    tr("保留文件列表 · 暂不拆分", "File list kept · not split yet").into()
                 } else {
-                    format!(
+                    trf!(
                         "{} 次引用   ·   {} 个共享文件   ·   待归类 {}",
+                        "{} reference(s)   ·   {} shared file(s)   ·   {} unassigned",
                         c.references,
                         c.shared,
                         c.missing.len()
@@ -772,16 +839,22 @@ impl Reader {
                 13.,
             ))
             .child(spacer())
-            .child(self.btn("sources", "查看依据", Kind::Quiet, cx, |v, _, _| {
-                v.dialog(Dialog::Sources)
-            }))
+            .child(self.btn(
+                "sources",
+                tr("查看依据", "View Sources"),
+                Kind::Quiet,
+                cx,
+                |v, _, _| v.dialog(Dialog::Sources),
+            ))
             .child(div().w(px(216.)).child(Input::new(&self.search)));
         if !s.draft.open_questions.is_empty() {
-            top = top.child(
-                self.btn("questions", "待确认", Kind::Danger, cx, |v, _, _| {
-                    v.dialog(Dialog::Sources)
-                }),
-            );
+            top = top.child(self.btn(
+                "questions",
+                tr("待确认", "Open Questions"),
+                Kind::Danger,
+                cx,
+                |v, _, _| v.dialog(Dialog::Sources),
+            ));
         }
         let mut foot = row()
             .flex_none()
@@ -790,28 +863,33 @@ impl Reader {
             .h(px(62.))
             .border_t_1()
             .border_color(p.line)
-            .child(
-                self.btn(
-                    "revise",
-                    "请 Skill 补充",
-                    Kind::Quiet,
-                    cx,
-                    |v, _, cx| match v.book().handoff() {
-                        Ok(path) => v.dialog(Dialog::Handoff(path.display().to_string())),
-                        Err(e) => v.toast(format!("{e:#}"), cx),
-                    },
-                ),
-            );
+            .child(self.btn(
+                "revise",
+                tr("请 Skill 补充", "Ask Skill to Fill In"),
+                Kind::Quiet,
+                cx,
+                |v, _, cx| match v.book().handoff() {
+                    Ok(path) => v.dialog(Dialog::Handoff(path.display().to_string())),
+                    Err(e) => v.toast(format!("{e:#}"), cx),
+                },
+            ));
         if flat {
             foot = foot.child(
-                label("清单已就绪，可按文件阅读", p.weak, 12.)
-                    .flex_1()
-                    .truncate(),
+                label(
+                    tr("清单已就绪，可按文件阅读", "List ready; read by file"),
+                    p.weak,
+                    12.,
+                )
+                .flex_1()
+                .truncate(),
             );
         } else if let Some((key, error)) = errors.first() {
             let id = key.clone();
             let error = if scope.active() {
-                format!("完整草案需调整 · {error}，查看全部")
+                trf!(
+                    "完整草案需调整 · {error}，查看全部",
+                    "Full draft needs changes · {error}; view all"
+                )
             } else {
                 error.clone()
             };
@@ -834,9 +912,16 @@ impl Reader {
             foot = foot.child(
                 label(
                     if pending == 0 {
-                        format!("草案 v{}  ·  可确认", s.draft.revision)
+                        trf!(
+                            "草案 v{}  ·  可确认",
+                            "Draft v{}  ·  ready to confirm",
+                            s.draft.revision
+                        )
                     } else {
-                        format!("{pending} 个模块引导待补充，可继续阅读")
+                        trf!(
+                            "{pending} 个模块引导待补充，可继续阅读",
+                            "{pending} module guide(s) incomplete; you can keep reading"
+                        )
                     },
                     p.weak,
                     12.,
@@ -849,7 +934,7 @@ impl Reader {
             .when(s.cancel_available(), |el| {
                 el.child(self.btn(
                     "cancel-edit",
-                    "取消调整",
+                    tr("取消调整", "Cancel Editing"),
                     Kind::Normal,
                     cx,
                     |v, w, cx| v.switch(w, cx, Session::cancel),
@@ -857,7 +942,7 @@ impl Reader {
             })
             .child(self.btn(
                 "flat",
-                "不拆分，按文件看",
+                tr("不拆分，按文件看", "Don't Split, Read by File"),
                 if flat { Kind::Primary } else { Kind::Normal },
                 cx,
                 |v, w, cx| v.switch(w, cx, Session::flat),
@@ -865,7 +950,7 @@ impl Reader {
             .when(!flat, |el| {
                 el.child(self.btn(
                     "confirm",
-                    "确认并开始阅读",
+                    tr("确认并开始阅读", "Confirm and Start Reading"),
                     if errors.is_empty() {
                         Kind::Primary
                     } else {

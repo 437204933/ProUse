@@ -1,6 +1,7 @@
 //! Normalized schema shared by all readers. Inventory paths are display
 //! data here. Only the local draft importer resolves verified source paths.
 use crate::compare::{Comparison, decode};
+use crate::i18n::tr;
 use crate::scope::Scope;
 use anyhow::{Context, Result, bail, ensure};
 use rustix::fs::{CWD, Mode as OpenMode, OFlags, openat};
@@ -99,11 +100,11 @@ impl FileEntry {
     }
     pub fn status(&self) -> &'static str {
         match self.kind.as_str() {
-            "added" => "新增",
-            "deleted" => "删除",
-            "renamed" if self.before_ref == self.after_ref => "仅重命名",
-            "renamed" => "重命名并修改",
-            _ => "修改",
+            "added" => tr("新增", "Added"),
+            "deleted" => tr("删除", "Deleted"),
+            "renamed" if self.before_ref == self.after_ref => tr("仅重命名", "Renamed"),
+            "renamed" => tr("重命名并修改", "Renamed and modified"),
+            _ => tr("修改", "Modified"),
         }
     }
     fn check(&self) -> Result<()> {
@@ -222,16 +223,23 @@ impl Focus {
     }
     pub fn location(&self) -> String {
         self.target()
-            .map(|(s, n)| format!("{} {n}", if s == 0 { "旧" } else { "新" }))
-            .unwrap_or_else(|| "待补充".into())
+            .map(|(s, n)| {
+                let side = if s == 0 {
+                    tr("旧", "Old")
+                } else {
+                    tr("新", "New")
+                };
+                format!("{side} {n}")
+            })
+            .unwrap_or_else(|| tr("待补充", "To be filled").into())
     }
 }
 pub fn rank(s: &str) -> &'static str {
     match s {
-        "high" => "高",
-        "medium" => "中",
-        "low" => "低",
-        _ => "未选",
+        "high" => tr("高", "High"),
+        "medium" => tr("中", "Medium"),
+        "low" => tr("低", "Low"),
+        _ => tr("未选", "Not set"),
     }
 }
 impl Module {

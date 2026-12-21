@@ -388,6 +388,19 @@ impl Store {
         }
         present(&self.root.join("onboarded")).unwrap_or(true)
     }
+    /// The saved interface language. None before the user picks one.
+    pub fn language(&self) -> Option<crate::i18n::Lang> {
+        let code = read_marker(self.root.join("language")).ok()?;
+        crate::i18n::Lang::parse(code.trim())
+    }
+    pub fn set_language(&self, lang: crate::i18n::Lang) -> Result<()> {
+        // Never create an empty ProUse directory before legacy migration runs.
+        if self.upgrade_source()?.is_some() {
+            return Ok(());
+        }
+        private_dir(&self.root)?;
+        atomic(&self.root.join("language"), lang.code().as_bytes())
+    }
     pub fn mark_onboarded(&self) -> Result<()> {
         // Never create an empty ProUse directory before legacy migration runs.
         if self.upgrade_source()?.is_some() {
@@ -914,6 +927,32 @@ mod upgrade {
         upgraded.mark_onboarded()?;
         assert!(!upgraded.root.exists());
         assert_eq!(upgraded.recent()?.len(), 1);
+        Ok(())
+    }
+
+    // The language choice must outlive a restart, a damaged file must not
+    // pick a language, and saving must not block the legacy migration.
+    #[test]
+    fn language_persists_and_ignores_damage() -> Result<()> {
+        use crate::i18n::Lang;
+        let fresh = tempfile::tempdir()?;
+        let store = Store::new(fresh.path().join("ProUse"));
+        assert_eq!(store.language(), None);
+        store.set_language(Lang::En)?;
+        assert_eq!(Store::new(store.root.clone()).language(), Some(Lang::En));
+        store.set_language(Lang::Zh)?;
+        assert_eq!(store.language(), Some(Lang::Zh));
+        fs::write(store.root.join("language"), "klingon")?;
+        assert_eq!(store.language(), None);
+
+        let legacy_base = tempfile::tempdir()?;
+        let old = Store::in_support(legacy_base.path(), false);
+        Store::new(old.legacy.clone().unwrap())
+            .open(example())?
+            .save()?;
+        let upgraded = Store::in_support(legacy_base.path(), false);
+        upgraded.set_language(Lang::En)?;
+        assert!(!upgraded.root.exists());
         Ok(())
     }
 }

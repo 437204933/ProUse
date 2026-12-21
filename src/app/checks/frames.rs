@@ -61,6 +61,19 @@ pub(super) async fn exercise(ui: &Ui) {
     ui.capture("onboarding-keys");
     ui.tap("onboard-done");
     ui.read(|v, _| assert!(v.dialog.is_none() && v.store.is_onboarded()));
+    // The guide's language switch is the app language: it is saved, and
+    // Settings can change it back from the home screen without a draft.
+    ui.read(|v, _| assert!(i18n::lang() == Lang::En && v.store.language() == Some(Lang::En)));
+    ui.capture("home-en");
+    ui.tap("settings");
+    ui.capture("settings-en");
+    ui.tap(("lang", 0usize));
+    ui.read(|v, _| assert!(i18n::lang() == Lang::Zh && v.store.language() == Some(Lang::Zh)));
+    ui.capture("settings");
+    ui.tap(("settings-section", 2usize));
+    ui.capture("settings-keys");
+    ui.key("escape");
+    ui.read(|v, _| assert!(v.dialog.is_none()));
     // Render integrations dialog with synthetic Orca/Herdr rows (no real host scan).
     ui.act(|v, _, _| {
         v.dialog(Dialog::Integrations {
@@ -159,8 +172,25 @@ pub(super) async fn exercise(ui: &Ui) {
     let t = ui.get("timer.ts");
     ui.file("m-retry", &t, Some((1, 62))).await;
     ui.capture("dark");
+    // English must reach the reading view, and Settings keeps the per-review
+    // appearance controls that moved out of the More dialog.
+    ui.act(|v, w, cx| v.set_lang(Lang::En, w, cx));
+    ui.capture("reading-en");
+    ui.act(|v, _, _| v.dialog(Dialog::Settings(Section::Look)));
+    ui.capture("settings-reading-en");
+    ui.tap(("theme", 1usize));
+    ui.read(|v, _| assert_eq!(v.session().dark, Some(false)));
+    ui.tap(("theme", 2usize));
+    ui.tap(("settings-section", 0usize));
+    ui.tap(("lang", 0usize));
+    ui.read(|v, _| assert!(i18n::lang() == Lang::Zh && v.session().dark == Some(true)));
+    ui.key("escape");
+    ui.read(|v, _| assert!(v.dialog.is_none()));
     // Overview minimap must sit to the right of code and scrub on click.
-    let map = ui.frame(|w, _| w.qa_rect(&"diff-minimap".into()).expect("missing diff-minimap"));
+    let map = ui.frame(|w, _| {
+        w.qa_rect(&"diff-minimap".into())
+            .expect("missing diff-minimap")
+    });
     let before_top = ui.code(|c| c.top());
     ui.click(f32::from(map.center().x), f32::from(map.top()) + 8.);
     ui.draw();

@@ -1,5 +1,6 @@
 //! Read-only discovery of local workspaces registered in Orca and Herdr.
 //! Never mutates external app state or executes shell commands.
+use crate::{i18n::tr, trf};
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -344,9 +345,9 @@ fn parse_orca_worktrees_into(
             .map(clean_branch)
             .filter(|s| !s.is_empty());
         let detail = match (wt.is_main_worktree.unwrap_or(false), branch) {
-            (true, Some(b)) => format!("主工作树 · {b}"),
+            (true, Some(b)) => trf!("主工作树 · {b}", "Main worktree · {b}"),
             (false, Some(b)) => format!("Worktree · {b}"),
-            (true, None) => "主工作树".into(),
+            (true, None) => tr("主工作树", "Main worktree").into(),
             (false, None) => "Worktree".into(),
         };
         let name = wt.display_name.unwrap_or_default();
@@ -376,8 +377,8 @@ fn parse_orca_repos_into(
             continue;
         };
         let detail = match repo.kind.as_deref() {
-            Some(k) if !k.trim().is_empty() => format!("仓库 · {k}"),
-            _ => "仓库".into(),
+            Some(k) if !k.trim().is_empty() => trf!("仓库 · {k}", "Repo · {k}"),
+            _ => tr("仓库", "Repo").into(),
         };
         push_candidate(
             out,
@@ -413,7 +414,7 @@ fn parse_herdr_view_into(
             SourceApp::Herdr,
             item.name.unwrap_or_default(),
             raw_path,
-            "最近工作区".into(),
+            tr("最近工作区", "Recent space").into(),
             home,
             check_fs,
         );

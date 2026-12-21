@@ -39,7 +39,7 @@ Once installed, paste this inside any repository chat to prepare a review draft:
 $prouse Organize [PR/CR link or commit range] into a few feature groups with a one-line summary each and detailed checkpoints. Save a draft under .prouse/ in this workspace and open the preview. Keep feature-only filtering enabled and let me start reading.
 ```
 
-> On first launch, ProUse opens a bilingual (`中文 / EN`) onboarding guide with copy buttons for both prompts and a shortcut cheat-sheet. Reopen it anytime from Home, **More (`•••`)**, or `⌘⇧P`.
+> On first launch, ProUse opens a bilingual (`中文 / EN`) onboarding guide with copy buttons for both prompts and a shortcut cheat-sheet. Reopen it anytime from Home, **More (`•••`)**, or `⌘⇧P`. The guide's `中文 / EN` switch also sets the language of the whole interface; change it later in **Settings** (`⌘,`).
 
 ## Try It in One Minute
 
@@ -63,6 +63,7 @@ Download the Apple Silicon DMG from [GitHub Releases](https://github.com/4372049
 | Diff overview minimap | Vertical bar on the right edge of the diff showing deletions, additions, find hits, and selected word ticks; click or drag to scrub |
 | Collapse sidebar / Zen mode | `⌘B` toggles the left feature list; `⌘⇧↩` enters Zen fullscreen diff (`Esc` exits) |
 | Command palette | `⌘⇧P` to relaunch ProUse, open the workspace in Terminal, copy the `prouse` command, import from Orca / Herdr, open onboarding, or change theme/font size |
+| Settings | `⌘,` (or Home, More (`•••`), `⌘⇧P`) opens sectioned settings: General (interface language 中文 / English), Appearance (theme and code font size), and a keyboard shortcut reference |
 | Folder-only browse mode | Open any folder without drafts via `⌘O` or `prouse --workspace .` |
 | Orca / Herdr import | Read-only scan of local Orca repos/worktrees and Herdr recent spaces / active terminals from Home, More (`•••`), or `⌘⇧P` |
 | Auto-collapse read folders | Folders collapse automatically when all tracked files inside are read; shared files stay synced while feature checkboxes only tick at 100% |
