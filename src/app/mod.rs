@@ -7,12 +7,15 @@ use gpui_component::{
 use prouse::{
     code::{CodeView, Inspect, ReviewComplete, Scrolled, SplitMoved},
     features::{FeatureView, features},
+    i18n::{self, Lang, tr},
     model::*,
     navigation::{Catalog, Link, Location, Matches, Origin, Source as CodeSource},
     scope::Scope,
     session::*,
     storage::*,
+    trf,
     ui::*,
+    update,
     workspace::{self, Start, Workspace},
 };
 use std::{path::PathBuf, time::Duration};
@@ -24,11 +27,61 @@ mod onboarding;
 mod palette;
 mod preview;
 mod reading;
-use dialog::Dialog;
+use dialog::{Dialog, Section};
 #[cfg(feature = "qa")]
 pub mod checks;
 
-const CALL: &str = "$prouse 按功能整理这次改动，在当前项目的 .prouse/ 生成草稿并打开预览。";
+fn call() -> &'static str {
+    tr(
+        "$prouse 按功能整理这次改动，在当前项目的 .prouse/ 生成草稿并打开预览。",
+        "$prouse Organize this change by feature, save a draft under .prouse/ in this workspace, and open the preview.",
+    )
+}
+// Input placeholders are stored in the fields, so a language switch sets them again.
+fn hints() -> [&'static str; 3] {
+    [
+        tr("查找路径  ⌘F", "Find path  ⌘F"),
+        tr("查找当前文件  ⌘F", "Find in file  ⌘F"),
+        tr(
+            "输入命令或快捷键（例如：重开、终端、禅模式、搜索）",
+            "Type a command (e.g. relaunch, terminal, zen, search)",
+        ),
+    ]
+}
+/// Point the component locale and the menu bar at the current language.
+pub fn apply_lang(cx: &mut App) {
+    gpui_component::set_locale(i18n::lang().code());
+    cx.set_menus(vec![Menu {
+        name: "ProUse".into(),
+        items: vec![
+            MenuItem::action(tr("命令面板…", "Command Palette…"), crate::Palette),
+            MenuItem::action(
+                tr("打开工作区或草案…", "Open Workspace or Draft…"),
+                crate::Choose,
+            ),
+            MenuItem::action(tr("查找文件", "Find"), crate::Find),
+            MenuItem::action(tr("搜索代码", "Search Code"), crate::FindCode),
+            MenuItem::action(
+                tr("收起 / 显示功能点", "Toggle Feature Sidebar"),
+                crate::ToggleSidebar,
+            ),
+            MenuItem::action(tr("切换禅模式", "Toggle Zen Mode"), crate::ToggleZen),
+            MenuItem::action(tr("设置…", "Settings…"), crate::Settings),
+            MenuItem::separator(),
+            MenuItem::action(tr("关闭窗口", "Close Window"), crate::Close),
+            MenuItem::action(tr("退出 ProUse", "Quit ProUse"), crate::Quit),
+        ],
+    }]);
+}
+enum Upgrade {
+    Idle,
+    Checking,
+    Latest,
+    Found(update::Release),
+    Installing,
+    Ready,
+    Failed(String),
+}
 enum Opened {
     Choices(workspace::Drafts),
     Package(Box<Book>, Option<PathBuf>),
@@ -81,6 +134,7 @@ pub struct Reader {
     tree_handle: ScrollHandle,
     detail_handle: ScrollHandle,
     short: bool,
+    upgrade: Upgrade,
     #[cfg(feature = "qa")]
     hold_file: Option<async_channel::Receiver<()>>,
     #[cfg(feature = "qa")]
@@ -95,10 +149,11 @@ impl Reader {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
+        let [path_hint, find_hint, command_hint] = hints();
         let search = cx.new(|cx| {
             InputState::new(window, cx)
                 .validate(|text, _| !text.contains(['\n', '\r']))
-                .placeholder("查找路径  ⌘F")
+                .placeholder(path_hint)
         });
         cx.subscribe(&search, |v, field, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
@@ -118,7 +173,7 @@ impl Reader {
         let in_find = cx.new(|cx| {
             InputState::new(window, cx)
                 .validate(|text, _| !text.contains(['\n', '\r']))
-                .placeholder("查找当前文件  ⌘F")
+                .placeholder(find_hint)
         });
         cx.subscribe(&in_find, |v, field, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
@@ -134,7 +189,7 @@ impl Reader {
         let palette_field = cx.new(|cx| {
             InputState::new(window, cx)
                 .validate(|text, _| !text.contains(['\n', '\r']))
-                .placeholder("输入命令或快捷键（例如：重开、终端、禅模式、搜索）")
+                .placeholder(command_hint)
         });
         cx.subscribe(&palette_field, |v, _, event: &InputEvent, cx| {
             if let InputEvent::Change = event {
@@ -161,10 +216,7 @@ impl Reader {
             Err(e) => (vec![], format!("{e:#}")),
         };
         let initial_dialog = if show_onboarding && failure.is_empty() && !store.is_onboarded() {
-            Some(Dialog::Onboarding {
-                step: 0,
-                lang: onboarding::Lang::Zh,
-            })
+            Some(Dialog::Onboarding { step: 0 })
         } else {
             None
         };
@@ -209,6 +261,7 @@ impl Reader {
             tree_handle: ScrollHandle::new(),
             detail_handle: ScrollHandle::new(),
             short: false,
+            upgrade: Upgrade::Idle,
             #[cfg(feature = "qa")]
             hold_file: None,
             #[cfg(feature = "qa")]
@@ -342,6 +395,61 @@ impl Reader {
         self.search
             .update(cx, |field, cx| field.set_value("", w, cx));
     }
+    fn set_lang(&mut self, lang: Lang, w: &mut Window, cx: &mut Context<Self>) {
+        i18n::set_lang(lang);
+        apply_lang(cx);
+        let [path, find, command] = hints();
+        self.search
+            .update(cx, |f, cx| f.set_placeholder(path, w, cx));
+        self.in_find
+            .update(cx, |f, cx| f.set_placeholder(find, w, cx));
+        self.palette_field
+            .update(cx, |f, cx| f.set_placeholder(command, w, cx));
+        self.browse
+            .field
+            .update(cx, |f, cx| f.set_placeholder(browse::hint(), w, cx));
+        if let Err(e) = self.store.set_language(lang) {
+            self.toast(format!("{e:#}"), cx);
+        }
+        cx.refresh_windows();
+    }
+    // Only an explicit click reaches the network.
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        self.upgrade = Upgrade::Checking;
+        let job = cx.background_executor().spawn(async { update::check() });
+        cx.spawn(async move |v, cx| {
+            let result = job.await;
+            let _ = v.update(cx, |v, cx| {
+                v.upgrade = match result {
+                    Ok(r) if update::newer(&r.version, update::CURRENT) => Upgrade::Found(r),
+                    Ok(_) => Upgrade::Latest,
+                    Err(e) => Upgrade::Failed(format!("{e:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Upgrade::Found(release) = std::mem::replace(&mut self.upgrade, Upgrade::Installing)
+        else {
+            return;
+        };
+        let job = cx
+            .background_executor()
+            .spawn(async move { update::install(&release) });
+        cx.spawn(async move |v, cx| {
+            let result = job.await;
+            let _ = v.update(cx, |v, cx| {
+                v.upgrade = match result {
+                    Ok(()) => Upgrade::Ready,
+                    Err(e) => Upgrade::Failed(format!("{e:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn dialog(&mut self, next: Dialog) {
         self.browse.pause_navigation();
         self.dialog = Some(next);
@@ -371,7 +479,13 @@ impl Reader {
                 return;
             }
         }
-        self.toast("未找到内置示例。请打开完整的 ProUse.app。", cx);
+        self.toast(
+            tr(
+                "未找到内置示例。请打开完整的 ProUse.app。",
+                "Built-in example not found. Open the full ProUse.app.",
+            ),
+            cx,
+        );
     }
     fn choose(&mut self, cx: &mut Context<Self>) {
         if self.opening.is_some() {
@@ -381,7 +495,7 @@ impl Reader {
             files: true,
             directories: true,
             multiple: false,
-            prompt: Some("打开工作区或草案".into()),
+            prompt: Some(tr("打开工作区或草案", "Open Workspace or Draft").into()),
         });
         cx.spawn(async move |v, cx| {
             let result = path.await;
@@ -393,7 +507,11 @@ impl Reader {
                 }
                 Ok(Ok(None)) => (),
                 _ => {
-                    v.failure = "打开文件选择器失败，请重新选择阅读包".into();
+                    v.failure = tr(
+                        "打开文件选择器失败，请重新选择阅读包",
+                        "Could not open the file picker. Choose the review package again.",
+                    )
+                    .into();
                     cx.notify();
                 }
             });
@@ -402,7 +520,13 @@ impl Reader {
     }
     pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.opening.is_some() {
-            self.toast("还在检查上一份阅读包，请稍后重新打开", cx);
+            self.toast(
+                tr(
+                    "还在检查上一份阅读包，请稍后重新打开",
+                    "Still checking the previous review package. Try again shortly.",
+                ),
+                cx,
+            );
             return;
         }
         if !self.persist(cx) {
@@ -446,7 +570,10 @@ impl Reader {
                             v.tree_handle = ScrollHandle::new();
                         }
                         Err(err) => {
-                            v.failure = format!("无法打开工作区 · {err:#}");
+                            v.failure = trf!(
+                                "无法打开工作区 · {err:#}",
+                                "Cannot open workspace · {err:#}"
+                            );
                         }
                     }
                     cx.notify();
@@ -458,7 +585,13 @@ impl Reader {
     }
     pub fn import(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.opening.is_some() {
-            self.toast("还在检查上一份阅读包，请稍后重新打开", cx);
+            self.toast(
+                tr(
+                    "还在检查上一份阅读包，请稍后重新打开",
+                    "Still checking the previous review package. Try again shortly.",
+                ),
+                cx,
+            );
             return;
         }
         if !self.persist(cx) {
@@ -504,7 +637,7 @@ impl Reader {
                             v.message.clear();
                             match v.store.recent() {
                                 Ok(r) => v.recent = r,
-                                Err(e) => v.message = format!("最近阅读未能刷新 · {e:#}"),
+                                Err(e) => v.message = trf!("最近阅读未能刷新 · {e:#}", "Could not refresh Recent · {e:#}"),
                             }
                             v.clear_filter(window, cx);
                             v.focus.focus(window);
@@ -513,7 +646,7 @@ impl Reader {
                         }
                         Err(err) => {
                             v.failure =
-                                format!("{err:#}。请打开草稿所在的项目或完整阅读包。若工作区文件已变化，请从「最近阅读」恢复已保存的版本，或重新生成草稿。");
+                                trf!("{err:#}。请打开草稿所在的项目或完整阅读包。若工作区文件已变化，请从「最近阅读」恢复已保存的版本，或重新生成草稿。", "{err:#}. Open the project that contains the draft, or a full review package. If workspace files have changed, restore the saved version from Recent or regenerate the draft.");
                             v.retry = path;
                         }
                     }
@@ -567,7 +700,7 @@ impl Reader {
         let status = if query.is_empty() {
             String::new()
         } else if total == 0 {
-            "无匹配".into()
+            tr("无匹配", "No matches").into()
         } else {
             format!("{idx} / {total}")
         };
@@ -764,7 +897,10 @@ impl Reader {
                 self.save_error.clear();
             }
             Err(e) => {
-                self.save_error = format!("确认失败，旧方案已保留。{e:#}");
+                self.save_error = trf!(
+                    "确认失败，旧方案已保留。{e:#}",
+                    "Confirm failed; the previous plan was kept. {e:#}"
+                );
             }
         }
     }
@@ -774,7 +910,13 @@ impl Reader {
         }
         if self.scope().active() && self.session().mode == Mode::Draft {
             if (redo && self.session().can_redo()) || (!redo && self.session().can_undo()) {
-                self.toast("显示全部文件后可撤销或重做草案调整", cx);
+                self.toast(
+                    tr(
+                        "显示全部文件后可撤销或重做草案调整",
+                        "Show all files to undo or redo draft edits",
+                    ),
+                    cx,
+                );
             }
             return;
         }
@@ -786,7 +928,13 @@ impl Reader {
         } else {
             if !self.session().can_undo_in(self.scope()) {
                 if self.session().can_undo() {
-                    self.toast("上次操作涉及隐藏文件，显示全部后可撤销", cx);
+                    self.toast(
+                        tr(
+                            "上次操作涉及隐藏文件，显示全部后可撤销",
+                            "The last action touched hidden files. Show all files to undo it",
+                        ),
+                        cx,
+                    );
                 }
                 return;
             }
@@ -800,9 +948,9 @@ impl Reader {
         self.persist(cx);
         self.toast(
             if redo {
-                "已重做"
+                tr("已重做", "Redone")
             } else {
-                "已撤销上次操作"
+                tr("已撤销上次操作", "Undid the last action")
             },
             cx,
         );
@@ -891,7 +1039,7 @@ impl Reader {
                         .map(str::to_owned)
                     {
                         cx.write_to_clipboard(ClipboardItem::new_string(word.clone()));
-                        self.toast(format!("已复制：{word}"), cx);
+                        self.toast(trf!("已复制：{word}", "Copied: {word}"), cx);
                     }
                 }
                 "[" => {
@@ -919,7 +1067,7 @@ impl Reader {
 
 fn level(p: Palette, importance: &str) -> Div {
     badge(
-        format!("重要性 · {}", rank(importance)),
+        trf!("重要性 · {}", "Importance · {}", rank(importance)),
         match importance {
             "high" => p.danger,
             "medium" => p.warn,
@@ -951,7 +1099,7 @@ impl Reader {
             .border_color(p.line)
             .pt_4()
             .gap_2()
-            .child(strong("最近阅读", p.weak, 13.).flex_none())
+            .child(strong(tr("最近阅读", "Recent"), p.weak, 13.).flex_none())
             .child(
                 col()
                     .id("recent-scroll")
@@ -963,9 +1111,9 @@ impl Reader {
                                 .items_center()
                                 .py_4()
                                 .gap_2()
-                                .child(strong("还没有阅读记录", p.text, 15.))
+                                .child(strong(tr("还没有阅读记录", "Nothing read yet"), p.text, 15.))
                                 .child(label(
-                                    "打开本地阅读包或 manifest.json，之后可以从这里继续。",
+                                    tr("打开本地阅读包或 manifest.json，之后可以从这里继续。", "Open a local review package or manifest.json, then pick up from here later."),
                                     p.weak,
                                     13.,
                                 )),
@@ -995,7 +1143,7 @@ impl Reader {
                                     )
                                     .child(spacer())
                                     .child(
-                                        label(format!("{} 个文件", item.files), p.weak, 13.)
+                                        label(trf!("{} 个文件", "{} file(s)", item.files), p.weak, 13.)
                                             .flex_none(),
                                     )
                                     .child(
@@ -1012,14 +1160,14 @@ impl Reader {
                                             Ok(path) => v.import(path, cx),
                                             Err(e) => {
                                                 v.retry = None;
-                                                v.failure = format!("无法打开这份阅读记录 · {e:#}");
+                                                v.failure = trf!("无法打开这份阅读记录 · {e:#}", "Cannot open this entry · {e:#}");
                                             }
                                         }
                                     })),
                             )
                             .child(self.btn(
                                 ("forget", i),
-                                "移除",
+                                tr("移除", "Remove"),
                                 Kind::Quiet,
                                 cx,
                                 move |v, _, _| v.dialog(Dialog::Forget(forget.clone())),
@@ -1042,9 +1190,16 @@ impl Reader {
                     .child(logo(if self.short { 98. } else { 124. }))
                     .child(strong("ProUse", p.text, 30.).flex_none())
                     .child(
-                        label("先看功能变化，再核对关键代码。", p.weak, 15.)
-                            .mt_1()
-                            .flex_none(),
+                        label(
+                            tr(
+                                "先看功能变化，再核对关键代码。",
+                                "See what changed by feature first, then verify the key code.",
+                            ),
+                            p.weak,
+                            15.,
+                        )
+                        .mt_1()
+                        .flex_none(),
                     )
                     .child(
                         row()
@@ -1055,7 +1210,7 @@ impl Reader {
                             .child(
                                 self.btn(
                                     "open",
-                                    "打开工作区或草案…   ⌘O",
+                                    tr("打开工作区或草案…   ⌘O", "Open Workspace or Draft…   ⌘O"),
                                     Kind::Primary,
                                     cx,
                                     |v, _, cx| v.choose(cx),
@@ -1066,7 +1221,7 @@ impl Reader {
                             .child(
                                 self.btn(
                                     "example",
-                                    "试读示例",
+                                    tr("试读示例", "Try Example"),
                                     Kind::Normal,
                                     cx,
                                     |v, _, cx| v.example(cx),
@@ -1077,7 +1232,7 @@ impl Reader {
                             .child(
                                 self.btn(
                                     "import-external",
-                                    "从 Orca / Herdr 导入",
+                                    tr("从 Orca / Herdr 导入", "Import from Orca / Herdr"),
                                     Kind::Normal,
                                     cx,
                                     |v, _, cx| v.open_integrations(cx),
@@ -1088,10 +1243,21 @@ impl Reader {
                             .child(
                                 self.btn(
                                     "onboarding",
-                                    "新手引导",
+                                    tr("新手引导", "Onboarding"),
                                     Kind::Quiet,
                                     cx,
-                                    |v, _, _| v.open_onboarding(onboarding::Lang::Zh),
+                                    |v, _, _| v.open_onboarding(),
+                                )
+                                .h(px(36.))
+                                .px_3(),
+                            )
+                            .child(
+                                self.btn(
+                                    "settings",
+                                    tr("设置", "Settings"),
+                                    Kind::Quiet,
+                                    cx,
+                                    |v, _, _| v.dialog(Dialog::Settings(Section::General)),
                                 )
                                 .h(px(36.))
                                 .px_3(),
@@ -1109,17 +1275,24 @@ impl Reader {
                     .bg(p.panel)
                     .px_5()
                     .gap_3()
-                    .child(strong("在 Agent 对话中使用", p.weak, 12.).flex_none())
-                    .child(label(CALL, p.text, 13.).truncate())
+                    .child(
+                        strong(
+                            tr("在 Agent 对话中使用", "Use in an Agent chat"),
+                            p.weak,
+                            12.,
+                        )
+                        .flex_none(),
+                    )
+                    .child(label(call(), p.text, 13.).truncate())
                     .child(spacer())
                     .child(self.btn(
                         "copy-call",
-                        "复制调用示例",
+                        tr("复制调用示例", "Copy Example Prompt"),
                         Kind::Normal,
                         cx,
                         |v, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(CALL.to_string()));
-                            v.toast("已复制调用示例", cx);
+                            cx.write_to_clipboard(ClipboardItem::new_string(call().to_string()));
+                            v.toast(tr("已复制调用示例", "Example prompt copied"), cx);
                         },
                     )),
             )
@@ -1140,7 +1313,7 @@ impl Reader {
             .gap_2()
             .border_b_1()
             .border_color(p.line)
-            .child(self.btn("library", "‹ 最近", Kind::Quiet, cx, |v, w, cx| {
+            .child(self.btn("library", tr("‹ 最近", "‹ Recent"), Kind::Quiet, cx, |v, w, cx| {
                 v.home(w, cx)
             }))
             .when(!draft, |el| {
@@ -1162,9 +1335,9 @@ impl Reader {
                             ))
                             .tooltip(move |w, cx| {
                                 gpui_component::tooltip::Tooltip::new(if left_hidden {
-                                    "显示功能点  ⌘B"
+                                    tr("显示功能点  ⌘B", "Show features  ⌘B")
                                 } else {
-                                    "收起功能点  ⌘B"
+                                    tr("收起功能点  ⌘B", "Hide features  ⌘B")
                                 })
                                 .build(w, cx)
                             })
@@ -1184,7 +1357,7 @@ impl Reader {
                             .hover(move |s| s.bg(p.raised))
                             .child(explorer::glyph(explorer::Glyph::Zen, p.weak))
                             .tooltip(|w, cx| {
-                                gpui_component::tooltip::Tooltip::new("禅模式（全屏看 Diff）  ⌘⇧↩")
+                                gpui_component::tooltip::Tooltip::new(tr("禅模式（全屏看 Diff）  ⌘⇧↩", "Zen mode (fullscreen diff)  ⌘⇧↩"))
                                     .build(w, cx)
                             })
                             .on_click(cx.listener(|v, _, w, cx| {
@@ -1216,9 +1389,9 @@ impl Reader {
                     self.btn(
                         "features-only",
                         if scope.active() {
-                            format!("✓ 只看功能改动  ·  隐藏 {hidden}")
+                            trf!("✓ 只看功能改动  ·  隐藏 {hidden}", "✓ Feature changes only  ·  {hidden} hidden")
                         } else {
-                            "只看功能改动".into()
+                            tr("只看功能改动", "Feature changes only").into()
                         },
                         if scope.active() {
                             Kind::On
@@ -1230,7 +1403,7 @@ impl Reader {
                     )
                     .tooltip(move |w, cx| {
                         gpui_component::tooltip::Tooltip::new(
-                            "自动过滤测试、快照与纯文档，保留已有进度",
+                            tr("自动过滤测试、快照与纯文档，保留已有进度", "Filters out tests, snapshots, and pure docs; progress is kept"),
                         )
                         .build(w, cx)
                     }),
@@ -1243,8 +1416,8 @@ impl Reader {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .filter(|n| !n.is_empty())
-                        .unwrap_or_else(|| "工作区".into());
-                    let hint = format!("已关联工作区：{}  ·  点击切换", root.display());
+                        .unwrap_or_else(|| tr("工作区", "Workspace").into());
+                    let hint = trf!("已关联工作区：{}  ·  点击切换", "Bound workspace: {}  ·  click to switch", root.display());
                     self.btn("workspace-chip", name, Kind::Normal, cx, |v, _, cx| {
                         v.bind_workspace(cx)
                     })
@@ -1254,12 +1427,12 @@ impl Reader {
                         gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx)
                     })
                 } else {
-                    self.btn("bind-workspace", "关联工作区", Kind::On, cx, |v, _, cx| {
+                    self.btn("bind-workspace", tr("关联工作区", "Bind Workspace"), Kind::On, cx, |v, _, cx| {
                         v.bind_workspace(cx)
                     })
                     .tooltip(|w, cx| {
                         gpui_component::tooltip::Tooltip::new(
-                            "绑定本地项目文件夹，支持跨文件定义跳转与全库搜索",
+                            tr("绑定本地项目文件夹，支持跨文件定义跳转与全库搜索", "Bind a local project folder for cross-file definition jumps and project-wide search"),
                         )
                         .build(w, cx)
                     })
@@ -1272,7 +1445,7 @@ impl Reader {
                                 .flex_none()
                                 .gap_1()
                                 .mx_2()
-                                .child(strong(format!("已读 {n} / {total}"), p.weak, 12.).truncate())
+                                .child(strong(trf!("已读 {n} / {total}", "Read {n} / {total}"), p.weak, 12.).truncate())
                                 .child(
                                     div().w_full().h(px(3.)).bg(p.raised).rounded_full().child(
                                         div()
@@ -1286,7 +1459,7 @@ impl Reader {
                     })
                     .child(self.btn(
                         "search-code",
-                        "搜索代码  ⌘⇧F",
+                        tr("搜索代码  ⌘⇧F", "Search code  ⌘⇧F"),
                         Kind::Quiet,
                         cx,
                         |v, w, cx| v.show_search(w, cx),
@@ -1295,7 +1468,7 @@ impl Reader {
             .when(draft && self.editing, |el| {
                 el.child(self.btn(
                     "close-editor",
-                    "方案预览",
+                    tr("方案预览", "Plan Preview"),
                     Kind::Link,
                     cx,
                     |v, w, cx| {
@@ -1309,7 +1482,7 @@ impl Reader {
                     v.dialog(Dialog::Display)
                 })
                 .tooltip(|w, cx| {
-                    gpui_component::tooltip::Tooltip::new("更多操作与显示设置").build(w, cx)
+                    gpui_component::tooltip::Tooltip::new(tr("更多操作", "More actions")).build(w, cx)
                 }),
             )
     }
@@ -1326,7 +1499,7 @@ impl Reader {
                     .child(label(self.save_error.clone(), p.danger, 13.).flex_1())
                     .child(self.btn(
                         "retry-save",
-                        "重试保存",
+                        tr("重试保存", "Retry Save"),
                         Kind::Normal,
                         cx,
                         |v, _, cx| {
@@ -1346,7 +1519,7 @@ impl Reader {
                     .when(self.retry.is_some(), |bar| {
                         bar.child(self.btn(
                             "retry-open",
-                            "重试导入",
+                            tr("重试导入", "Retry Import"),
                             Kind::Normal,
                             cx,
                             |v, _, cx| {
@@ -1356,22 +1529,28 @@ impl Reader {
                             },
                         ))
                     })
-                    .child(self.btn("other", "重新打开", Kind::Normal, cx, |v, _, cx| {
-                        v.choose(cx)
-                    }))
-                    .child(self.btn("back", "返回", Kind::Quiet, cx, |v, _, _| {
-                        v.failure.clear();
-                        v.retry = None;
-                    })),
+                    .child(self.btn(
+                        "other",
+                        tr("重新打开", "Reopen"),
+                        Kind::Normal,
+                        cx,
+                        |v, _, cx| v.choose(cx),
+                    ))
+                    .child(
+                        self.btn("back", tr("返回", "Back"), Kind::Quiet, cx, |v, _, _| {
+                            v.failure.clear();
+                            v.retry = None;
+                        }),
+                    ),
             );
         }
         if let Some(book) = &self.book
             && let Some(plan) = &book.session.candidate
         {
             let state = if book.session.candidate_is_stale() {
-                "较早或分叉的候选"
+                tr("较早或分叉的候选", "Older or diverged candidate")
             } else {
-                "新候选"
+                tr("新候选", "New candidate")
             };
             stack = stack.child(
                 row()
@@ -1381,25 +1560,28 @@ impl Reader {
                     .py_1()
                     .child(
                         label(
-                            format!(
+                            trf!(
                                 "{state} v{} · 当前草案 v{} · 确认版 {}",
+                                "{state} v{} · current draft v{} · confirmed {}",
                                 plan.revision,
                                 book.session.draft.revision,
-                                book.session
-                                    .confirmed
-                                    .as_ref()
-                                    .map_or("尚无".into(), |p| format!("v{}", p.revision))
+                                book.session.confirmed.as_ref().map_or(
+                                    tr("尚无", "none").into(),
+                                    |p| format!("v{}", p.revision)
+                                )
                             ),
                             p.accent,
                             13.,
                         )
                         .flex_1(),
                     )
-                    .child(
-                        self.btn("candidate", "查看候选", Kind::Normal, cx, |v, _, _| {
-                            v.dialog(Dialog::Candidate)
-                        }),
-                    ),
+                    .child(self.btn(
+                        "candidate",
+                        tr("查看候选", "View Candidate"),
+                        Kind::Normal,
+                        cx,
+                        |v, _, _| v.dialog(Dialog::Candidate),
+                    )),
             );
         }
         if !self.message.is_empty() {
@@ -1413,9 +1595,13 @@ impl Reader {
                             .flex_1()
                             .truncate(),
                     )
-                    .child(self.btn("dismiss", "知道了", Kind::Quiet, cx, |v, _, _| {
-                        v.message.clear()
-                    })),
+                    .child(self.btn(
+                        "dismiss",
+                        tr("知道了", "Got it"),
+                        Kind::Quiet,
+                        cx,
+                        |v, _, _| v.message.clear(),
+                    )),
             );
         }
         stack
@@ -1475,6 +1661,15 @@ impl Render for Reader {
             .on_action(cx.listener(|v, _: &crate::Palette, w, cx| {
                 if v.opening.is_none() && v.dialog.is_none() {
                     v.toggle_palette(w, cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &crate::Settings, w, cx| {
+                if v.opening.is_none() && v.dialog.is_none() {
+                    if v.palette_open {
+                        v.close_palette(w, cx);
+                    }
+                    v.dialog(Dialog::Settings(Section::General));
+                    cx.notify();
                 }
             }))
             .on_action(cx.listener(|v, _: &crate::ToggleSidebar, _, cx| {
@@ -1564,15 +1759,22 @@ impl Render for Reader {
                     .justify_center()
                     .gap_3()
                     .child(logo(76.))
-                    .child(strong("没有功能文件", p.text, 20.))
+                    .child(strong(tr("没有功能文件", "No feature files"), p.text, 20.))
                     .child(label(
-                        "这份改动仅包含测试或文档，已读状态保持不变。",
+                        tr(
+                            "这份改动仅包含测试或文档，已读状态保持不变。",
+                            "This change only contains tests or docs. Read state is unchanged.",
+                        ),
                         p.weak,
                         14.,
                     ))
                     .child(self.btn(
                         "show-all",
-                        format!("查看全部 {} 个文件", self.scope().count()),
+                        trf!(
+                            "查看全部 {} 个文件",
+                            "View all {} file(s)",
+                            self.scope().count()
+                        ),
                         Kind::Primary,
                         cx,
                         |v, _, cx| v.toggle_scope(cx),
@@ -1609,7 +1811,14 @@ impl Render for Reader {
                     .occlude()
                     .justify_center()
                     .bg(p.canvas.opacity(0.91))
-                    .child(strong("正在校验文件，并建立本机副本…", p.weak, 16.)),
+                    .child(strong(
+                        tr(
+                            "正在校验文件，并建立本机副本…",
+                            "Verifying files and creating a local copy…",
+                        ),
+                        p.weak,
+                        16.,
+                    )),
             );
         }
         root

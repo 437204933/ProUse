@@ -1,5 +1,5 @@
 //! All user decisions are local. A plan never owns code or read flags.
-use crate::{model::*, scope::Scope};
+use crate::{i18n::tr, model::*, scope::Scope, trf};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -58,16 +58,17 @@ pub struct Delta {
 impl Delta {
     pub fn summary(&self) -> String {
         let groups = if self.affected.is_empty() {
-            "按文件".to_owned()
+            tr("按文件", "by file").to_owned()
         } else {
-            self.affected.join("、")
+            self.affected.join(tr("、", ", "))
         };
-        format!(
+        trf!(
             "{} {} 个文件 · {}",
+            "{} {} file(s) · {}",
             if self.new_value {
-                "标为已读"
+                tr("标为已读", "Marked read")
             } else {
-                "取消已读"
+                tr("取消已读", "Marked unread")
             },
             self.ids.len(),
             groups

@@ -57,12 +57,18 @@ pub(super) struct Browse {
     problem: String,
     scroll: ScrollHandle,
 }
+pub(super) fn hint() -> &'static str {
+    tr(
+        "输入代码或文字，搜索整个项目",
+        "Type code or text to search the whole project",
+    )
+}
 impl Browse {
     pub(super) fn new(w: &mut Window, cx: &mut Context<Reader>) -> Self {
         let field = cx.new(|cx| {
             InputState::new(w, cx)
                 .validate(|text, _| !text.contains(['\n', '\r']))
-                .placeholder("输入代码或文字，搜索整个项目")
+                .placeholder(hint())
         });
         cx.subscribe(&field, |v, _, event: &InputEvent, cx| {
             if v.book.is_some() && v.browse.show_results() && matches!(event, InputEvent::Change) {
@@ -166,7 +172,7 @@ impl Reader {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("关联工作区".into()),
+            prompt: Some(tr("关联工作区", "Bind Workspace").into()),
         });
         cx.spawn(async move |v, cx| {
             let Ok(Ok(Some(dirs))) = request.await else {
@@ -238,7 +244,10 @@ impl Reader {
                                 v.run_search(cx);
                             }
                         }
-                        v.toast(format!("无法读取工作区 · {e:#}"), cx);
+                        v.toast(
+                            trf!("无法读取工作区 · {e:#}", "Cannot read workspace · {e:#}"),
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -385,7 +394,7 @@ impl Reader {
                                         .field
                                         .update(cx, |field, cx| field.set_value(term, w, cx));
                                 }
-                                v.toast("未找到唯一定义，已改为搜索相关代码", cx);
+                                v.toast(tr("未找到唯一定义，已改为搜索相关代码", "No unique definition found; searching related code instead"), cx);
                             }
                             1 => v.open_source(points.remove(0), 0, cx),
                             _ => v.browse.choices = points,
@@ -440,7 +449,7 @@ impl Reader {
                             v.browse.history.push((loc, view));
                             v.sync_source_path(window, cx);
                         }
-                        Err(e) => v.toast(format!("无法预览 · {e:#}"), cx),
+                        Err(e) => v.toast(trf!("无法预览 · {e:#}", "Cannot preview · {e:#}"), cx),
                     }
                     cx.notify();
                 })
@@ -586,9 +595,9 @@ impl Reader {
                         .child(
                             label(
                                 if item.limited {
-                                    "局部未找到定义"
+                                    tr("局部未找到定义", "No definition in partial results")
                                 } else {
-                                    "未找到本地定义"
+                                    tr("未找到本地定义", "No local definition found")
                                 },
                                 p.weak,
                                 12.,
@@ -599,7 +608,7 @@ impl Reader {
                         .when(self.browse.catalog.workspace.is_none(), |el| {
                             el.child(self.btn(
                                 "peek-bind-workspace",
-                                "关联工作区",
+                                tr("关联工作区", "Bind Workspace"),
                                 Kind::Link,
                                 cx,
                                 |v, _, cx| v.bind_workspace(cx),
@@ -607,7 +616,7 @@ impl Reader {
                         })
                         .child(self.btn(
                             "peek-search",
-                            "在项目中搜索",
+                            tr("在项目中搜索", "Search in Project"),
                             Kind::Link,
                             cx,
                             move |v, w, cx| {
@@ -644,11 +653,19 @@ impl Reader {
                         )
                         .child(label(
                             if item.limited {
-                                "局部结果 · 点击查找全部".into()
+                                tr(
+                                    "局部结果 · 点击查找全部",
+                                    "Partial results · click to find all",
+                                )
+                                .into()
                             } else if item.count > 1 {
-                                format!("{} 个定义 · 点击选择", item.count)
+                                trf!(
+                                    "{} 个定义 · 点击选择",
+                                    "{} definitions · click to choose",
+                                    item.count
+                                )
                             } else {
-                                "点击 / 双击跳转".into()
+                                tr("点击 / 双击跳转", "Click / double-click to jump").into()
                             },
                             p.weak,
                             12.,
@@ -676,10 +693,16 @@ impl Reader {
         )
     }
     fn back_button(&self, cx: &Context<Self>) -> Stateful<Div> {
-        self.btn("go-back", "‹ 返回", Kind::Quiet, cx, |v, w, cx| {
-            v.browse.back();
-            v.restore_focus(w, cx);
-        })
+        self.btn(
+            "go-back",
+            tr("‹ 返回", "‹ Back"),
+            Kind::Quiet,
+            cx,
+            |v, w, cx| {
+                v.browse.back();
+                v.restore_focus(w, cx);
+            },
+        )
     }
     pub(super) fn browse_panel(&self, cx: &Context<Self>) -> Option<Div> {
         let p = self.p;
@@ -698,9 +721,13 @@ impl Reader {
                 shell
                     .child(
                         top.child(
-                            strong(format!("{} 个候选定义", b.choices.len()), p.text, 14.)
-                                .flex_1()
-                                .truncate(),
+                            strong(
+                                trf!("{} 个候选定义", "{} candidate definitions", b.choices.len()),
+                                p.text,
+                                14.,
+                            )
+                            .flex_1()
+                            .truncate(),
                         )
                         .when(self.zen, |el| el.child(self.exit_zen_button(cx))),
                     )
@@ -745,7 +772,7 @@ impl Reader {
                 if origin == Origin::Workspace && b.catalog.workspace.is_none() && !b.scanning() {
                     filters = filters.child(self.btn(
                         "connect-search",
-                        "关联工作区",
+                        tr("关联工作区", "Bind Workspace"),
                         Kind::Link,
                         cx,
                         |v, _, cx| v.bind_workspace(cx),
@@ -771,24 +798,44 @@ impl Reader {
             let status = if !b.problem.is_empty() {
                 b.problem.clone()
             } else if b.scanning() && b.origin == Origin::Workspace {
-                "正在读取工作区…".into()
+                tr("正在读取工作区…", "Reading workspace…").into()
             } else if b.search.active() {
-                "正在搜索…".into()
+                tr("正在搜索…", "Searching…").into()
             } else if b.field.read(cx).value().trim().is_empty() {
                 match b.origin {
-                    Origin::Workspace => "搜索工作区所有可读源码，包括未改动的文件".into(),
-                    _ => "搜索所选版本的改动文件".into(),
+                    Origin::Workspace => tr(
+                        "搜索工作区所有可读源码，包括未改动的文件",
+                        "Searches all readable source in the workspace, including unchanged files",
+                    )
+                    .into(),
+                    _ => tr(
+                        "搜索所选版本的改动文件",
+                        "Searches changed files in the selected version",
+                    )
+                    .into(),
                 }
             } else if b.results.limited {
                 if b.results.skipped > 0 {
-                    format!("前 300 处匹配 · 跳过 {} 个不可读文件", b.results.skipped)
+                    trf!(
+                        "前 300 处匹配 · 跳过 {} 个不可读文件",
+                        "First 300 matches · skipped {} unreadable file(s)",
+                        b.results.skipped
+                    )
                 } else {
-                    "仅列出前 300 处结果，请缩小范围".into()
+                    tr(
+                        "仅列出前 300 处结果，请缩小范围",
+                        "Showing the first 300 results only; narrow your search",
+                    )
+                    .into()
                 }
             } else if b.results.skipped > 0 {
-                format!("{n} 处匹配 · 跳过 {} 个不可读文件", b.results.skipped)
+                trf!(
+                    "{n} 处匹配 · 跳过 {} 个不可读文件",
+                    "{n} match(es) · skipped {} unreadable file(s)",
+                    b.results.skipped
+                )
             } else {
-                format!("{n} 处匹配")
+                trf!("{n} 处匹配", "{n} match(es)")
             };
             return Some(
                 shell
@@ -908,8 +955,9 @@ impl Reader {
                                 .text_size(px(13.))
                                 .text_color(p.text)
                                 .tooltip(move |w, cx| {
-                                    gpui_component::tooltip::Tooltip::new(format!(
-                                        "{tip_path}  ·  可选中复制"
+                                    gpui_component::tooltip::Tooltip::new(trf!(
+                                        "{tip_path}  ·  可选中复制",
+                                        "{tip_path}  ·  selectable to copy"
                                     ))
                                     .build(w, cx)
                                 })
@@ -920,13 +968,24 @@ impl Reader {
                                 ),
                         )
                         .child(
-                            self.btn("copy-source-path", "复制", Kind::Quiet, cx, move |v, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_path.clone()));
-                                v.toast("已复制路径与行号", cx);
-                            })
+                            self.btn(
+                                "copy-source-path",
+                                tr("复制", "Copy"),
+                                Kind::Quiet,
+                                cx,
+                                move |v, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_path.clone(),
+                                    ));
+                                    v.toast(tr("已复制路径与行号", "Path and line copied"), cx);
+                                },
+                            )
                             .tooltip(|w, cx| {
-                                gpui_component::tooltip::Tooltip::new("复制完整路径与行号")
-                                    .build(w, cx)
+                                gpui_component::tooltip::Tooltip::new(tr(
+                                    "复制完整路径与行号",
+                                    "Copy full path and line",
+                                ))
+                                .build(w, cx)
                             }),
                         )
                         .when(self.zen, |el| el.child(self.exit_zen_button(cx))),

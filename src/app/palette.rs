@@ -26,6 +26,8 @@ pub(super) enum PaletteAction {
     SetTheme(Option<bool>),
     SetFont(u8),
     DisplayDialog,
+    Settings,
+    Updates,
     Quit,
 }
 
@@ -91,49 +93,68 @@ impl Reader {
         let has_code = self.active_code().is_some();
 
         items.push(PaletteItem {
-            label: "重开 ProUse".into(),
-            detail: "保存进度并重启应用",
+            label: tr("重开 ProUse", "Relaunch ProUse").into(),
+            detail: tr("保存进度并重启应用", "Save progress and restart the app"),
             shortcut: "",
             keywords: "restart relaunch reload reopen chongqi chongkai",
             action: PaletteAction::Relaunch,
         });
         if ws.is_some() {
             items.push(PaletteItem {
-                label: "在终端打开当前工作区".into(),
-                detail: "启动 Terminal 并定位到项目目录",
+                label: tr("在终端打开当前工作区", "Open Current Workspace in Terminal").into(),
+                detail: tr(
+                    "启动 Terminal 并定位到项目目录",
+                    "Launch Terminal in the project folder",
+                ),
                 shortcut: "",
                 keywords: "terminal term shell zhongduan console",
                 action: PaletteAction::OpenTerminal,
             });
         }
         items.push(PaletteItem {
-            label: "复制终端重开命令".into(),
+            label: tr("复制终端重开命令", "Copy Terminal Relaunch Command").into(),
             detail: if ws.is_some() {
-                "复制 prouse 命令到剪贴板"
+                tr(
+                    "复制 prouse 命令到剪贴板",
+                    "Copy the prouse command to the clipboard",
+                )
             } else {
-                "复制 prouse 启动命令"
+                tr("复制 prouse 启动命令", "Copy the prouse launch command")
             },
             shortcut: "",
             keywords: "terminal cli copy prouse command zhongduan mingli",
             action: PaletteAction::CopyCli,
         });
         items.push(PaletteItem {
-            label: "打开工作区或草案…".into(),
-            detail: "选择本地文件夹或阅读包",
+            label: tr("打开工作区或草案…", "Open Workspace or Draft…").into(),
+            detail: tr(
+                "选择本地文件夹或阅读包",
+                "Choose a local folder or review package",
+            ),
             shortcut: "⌘O",
             keywords: "open folder workspace package dakai wenjianjia",
             action: PaletteAction::OpenPicker,
         });
         items.push(PaletteItem {
-            label: "从 Orca / Herdr 导入工作区".into(),
-            detail: "只读扫描本机仓库、Worktree 与活跃终端目录",
+            label: tr(
+                "从 Orca / Herdr 导入工作区",
+                "Import Workspaces from Orca / Herdr",
+            )
+            .into(),
+            detail: tr(
+                "只读扫描本机仓库、Worktree 与活跃终端目录",
+                "Read-only scan of local repos, worktrees, and active terminal folders",
+            ),
             shortcut: "",
             keywords: "import orca herdr oka herd worktree workspace daoru",
             action: PaletteAction::ImportExternal,
         });
         items.push(PaletteItem {
-            label: "新手引导 / Onboarding".into(),
-            detail: "查看双语安装 Prompt 与快捷键指南",
+            label: tr("新手引导", "Onboarding").into(),
+            detail: tr(
+                "查看安装 Prompt 与快捷键指南",
+                "Install prompts and shortcut guide",
+            ),
             shortcut: "",
             keywords: "onboarding guide help tutorial prompt xinshou yindao",
             action: PaletteAction::Onboarding,
@@ -142,12 +163,15 @@ impl Reader {
         if has_book {
             items.push(PaletteItem {
                 label: if ws.is_some() {
-                    "切换关联工作区…"
+                    tr("切换关联工作区…", "Switch Bound Workspace…")
                 } else {
-                    "关联工作区…"
+                    tr("关联工作区…", "Bind Workspace…")
                 }
                 .into(),
-                detail: "绑定文件夹以启用跨文件跳转与搜索",
+                detail: tr(
+                    "绑定文件夹以启用跨文件跳转与搜索",
+                    "Bind a folder to enable cross-file jumps and search",
+                ),
                 shortcut: "",
                 keywords: "bind workspace folder link guanlian gongzuoqu",
                 action: PaletteAction::BindWorkspace,
@@ -155,24 +179,31 @@ impl Reader {
             if let Some(root) = ws.clone() {
                 if !ephemeral {
                     items.push(PaletteItem {
-                        label: "直接浏览当前工作区文件夹".into(),
-                        detail: "只读浏览整个项目目录",
+                        label: tr(
+                            "直接浏览当前工作区文件夹",
+                            "Browse Current Workspace Folder",
+                        )
+                        .into(),
+                        detail: tr("只读浏览整个项目目录", "Browse the whole project read-only"),
                         shortcut: "",
                         keywords: "browse folder workspace liulan wenjianjia",
                         action: PaletteAction::BrowseWorkspace(root.clone()),
                     });
                 }
                 items.push(PaletteItem {
-                    label: "刷新工作区索引".into(),
-                    detail: "重新扫描目录与 TypeScript 配置",
+                    label: tr("刷新工作区索引", "Refresh Workspace Index").into(),
+                    detail: tr(
+                        "重新扫描目录与 TypeScript 配置",
+                        "Rescan folders and TypeScript config",
+                    ),
                     shortcut: "",
                     keywords: "refresh reload rescan shuaxin",
                     action: PaletteAction::RefreshWorkspace(root),
                 });
             }
             items.push(PaletteItem {
-                label: "返回最近阅读".into(),
-                detail: "回到启动首页",
+                label: tr("返回最近阅读", "Back to Recent").into(),
+                detail: tr("回到启动首页", "Return to the home screen"),
                 shortcut: "",
                 keywords: "home recent library zuijin shouye",
                 action: PaletteAction::Home,
@@ -182,47 +213,53 @@ impl Reader {
         if reading {
             if has_code {
                 items.push(PaletteItem {
-                    label: "查找当前文件文本".into(),
-                    detail: "打开文件内查找栏",
+                    label: tr("查找当前文件文本", "Find in Current File").into(),
+                    detail: tr("打开文件内查找栏", "Open the find bar"),
                     shortcut: "⌘F",
                     keywords: "find search text file chazhao wenjian",
                     action: PaletteAction::InFileFind,
                 });
             }
             items.push(PaletteItem {
-                label: "筛选右侧文件路径".into(),
-                detail: "聚焦文件树路径搜索框",
+                label: tr("筛选右侧文件路径", "Filter File Paths").into(),
+                detail: tr("聚焦文件树路径搜索框", "Focus the file tree path filter"),
                 shortcut: if has_code { "" } else { "⌘F" },
                 keywords: "filter tree path shaixuan lujing",
                 action: PaletteAction::TreeFilter,
             });
             items.push(PaletteItem {
-                label: "全局搜索代码".into(),
-                detail: "搜索整个工作区或快照源码",
+                label: tr("全局搜索代码", "Search Code Globally").into(),
+                detail: tr(
+                    "搜索整个工作区或快照源码",
+                    "Search the whole workspace or snapshot source",
+                ),
                 shortcut: "⌘⇧F",
                 keywords: "global search code quanju sousuo",
                 action: PaletteAction::GlobalSearch,
             });
             items.push(PaletteItem {
                 label: if self.session().hidden {
-                    "显示左侧功能点"
+                    tr("显示左侧功能点", "Show Feature Sidebar")
                 } else {
-                    "收起左侧功能点"
+                    tr("收起左侧功能点", "Hide Feature Sidebar")
                 }
                 .into(),
-                detail: "切换功能导航栏",
+                detail: tr("切换功能导航栏", "Toggle the feature navigation"),
                 shortcut: "⌘B",
                 keywords: "sidebar collapse hide show fold cehlan gongnengdian",
                 action: PaletteAction::ToggleSidebar,
             });
             items.push(PaletteItem {
                 label: if self.zen {
-                    "退出禅模式"
+                    tr("退出禅模式", "Exit Zen Mode")
                 } else {
-                    "进入禅模式（全屏看 Diff）"
+                    tr(
+                        "进入禅模式（全屏看 Diff）",
+                        "Enter Zen Mode (Fullscreen Diff)",
+                    )
                 }
                 .into(),
-                detail: "隐藏顶栏与左右侧栏",
+                detail: tr("隐藏顶栏与左右侧栏", "Hide the top bar and both sidebars"),
                 shortcut: "⌘⇧↩",
                 keywords: "zen fullscreen focus quanping chanmoshi",
                 action: PaletteAction::ToggleZen,
@@ -230,12 +267,12 @@ impl Reader {
             if !ephemeral {
                 items.push(PaletteItem {
                     label: if self.only_unread {
-                        "显示全部已读与未读文件"
+                        tr("显示全部已读与未读文件", "Show Read and Unread Files")
                     } else {
-                        "仅看未读文件"
+                        tr("仅看未读文件", "Show Unread Files Only")
                     }
                     .into(),
-                    detail: "切换右侧文件树筛选",
+                    detail: tr("切换右侧文件树筛选", "Toggle the file tree filter"),
                     shortcut: "",
                     keywords: "unread weidu filter",
                     action: PaletteAction::ToggleUnread,
@@ -243,12 +280,15 @@ impl Reader {
                 if self.snap().features.active() {
                     items.push(PaletteItem {
                         label: if self.scope().active() {
-                            "显示全部改动（含测试与文档）"
+                            tr(
+                                "显示全部改动（含测试与文档）",
+                                "Show All Changes (Tests and Docs Included)",
+                            )
                         } else {
-                            "只看功能改动"
+                            tr("只看功能改动", "Feature Changes Only")
                         }
                         .into(),
-                        detail: "切换过滤范围",
+                        detail: tr("切换过滤范围", "Toggle the filter scope"),
                         shortcut: "",
                         keywords: "scope filter feature test doc",
                         action: PaletteAction::ToggleScope,
@@ -257,8 +297,8 @@ impl Reader {
             }
             if self.current_copy_path().is_some() {
                 items.push(PaletteItem {
-                    label: "复制当前文件路径".into(),
-                    detail: "写入剪贴板",
+                    label: tr("复制当前文件路径", "Copy Current File Path").into(),
+                    detail: tr("写入剪贴板", "Write to the clipboard"),
                     shortcut: "",
                     keywords: "copy path fuzhi lujing",
                     action: PaletteAction::CopyCurrentPath,
@@ -266,8 +306,8 @@ impl Reader {
             }
             if self.session().can_undo_in(self.scope()) {
                 items.push(PaletteItem {
-                    label: "撤销上次操作".into(),
-                    detail: "撤回已读标记或调整",
+                    label: tr("撤销上次操作", "Undo Last Action").into(),
+                    detail: tr("撤回已读标记或调整", "Revert a read mark or edit"),
                     shortcut: "⌘Z",
                     keywords: "undo chexiao",
                     action: PaletteAction::Undo,
@@ -278,59 +318,79 @@ impl Reader {
         if has_book {
             let font = self.session().font;
             items.push(PaletteItem {
-                label: "切换为深色外观".into(),
-                detail: "外观",
+                label: tr("切换为深色外观", "Switch to Dark Appearance").into(),
+                detail: tr("外观", "Appearance"),
                 shortcut: "",
                 keywords: "dark theme night shense heiye",
                 action: PaletteAction::SetTheme(Some(true)),
             });
             items.push(PaletteItem {
-                label: "切换为浅色外观".into(),
-                detail: "外观",
+                label: tr("切换为浅色外观", "Switch to Light Appearance").into(),
+                detail: tr("外观", "Appearance"),
                 shortcut: "",
                 keywords: "light theme day qianse baitian",
                 action: PaletteAction::SetTheme(Some(false)),
             });
             items.push(PaletteItem {
-                label: "外观跟随系统".into(),
-                detail: "外观",
+                label: tr("外观跟随系统", "Match System Appearance").into(),
+                detail: tr("外观", "Appearance"),
                 shortcut: "",
                 keywords: "system auto theme xitong",
                 action: PaletteAction::SetTheme(None),
             });
             items.push(PaletteItem {
-                label: "放大代码字号".into(),
-                detail: "显示",
+                label: tr("放大代码字号", "Increase Code Font Size").into(),
+                detail: tr("显示", "Display"),
                 shortcut: "⌘+",
                 keywords: "font zoom larger bigger zihao fangda",
                 action: PaletteAction::SetFont((font + 1).min(24)),
             });
             items.push(PaletteItem {
-                label: "缩小代码字号".into(),
-                detail: "显示",
+                label: tr("缩小代码字号", "Decrease Code Font Size").into(),
+                detail: tr("显示", "Display"),
                 shortcut: "⌘-",
                 keywords: "font zoom smaller zihao suoxiao",
                 action: PaletteAction::SetFont(font.saturating_sub(1).max(10)),
             });
             items.push(PaletteItem {
-                label: "重置代码字号（13 px）".into(),
-                detail: "显示",
+                label: tr("重置代码字号（13 px）", "Reset Code Font Size (13 px)").into(),
+                detail: tr("显示", "Display"),
                 shortcut: "⌘0",
                 keywords: "font reset zihao chongzhi",
                 action: PaletteAction::SetFont(13),
             });
             items.push(PaletteItem {
-                label: "打开更多与显示设置…".into(),
-                detail: "快捷键与外观",
+                label: tr("更多操作…", "More Actions…").into(),
+                detail: tr("撤销、工作区与快捷键", "Undo, workspace, and shortcuts"),
                 shortcut: "",
-                keywords: "settings more display shezhi gengduo",
+                keywords: "more actions undo gengduo",
                 action: PaletteAction::DisplayDialog,
             });
         }
 
         items.push(PaletteItem {
-            label: "退出 ProUse".into(),
-            detail: "保存进度并关闭应用",
+            label: tr("设置…", "Settings…").into(),
+            detail: tr(
+                "语言、外观、快捷键与更新",
+                "Language, appearance, shortcuts, and updates",
+            ),
+            shortcut: "⌘,",
+            keywords: "settings preferences language display shezhi yuyan",
+            action: PaletteAction::Settings,
+        });
+        items.push(PaletteItem {
+            label: tr("检查更新…", "Check for Updates…").into(),
+            detail: tr(
+                "查看当前版本并安装新版本",
+                "See the current version and install a new one",
+            ),
+            shortcut: "",
+            keywords: "update upgrade version release gengxin banben",
+            action: PaletteAction::Updates,
+        });
+        items.push(PaletteItem {
+            label: tr("退出 ProUse", "Quit ProUse").into(),
+            detail: tr("保存进度并关闭应用", "Save progress and close the app"),
             shortcut: "⌘Q",
             keywords: "quit exit tuichu",
             action: PaletteAction::Quit,
@@ -406,11 +466,15 @@ impl Reader {
                         .arg(&root)
                         .spawn()
                     {
-                        Ok(_) => self.toast("已在终端打开工作区", cx),
-                        Err(e) => self.toast(format!("无法打开终端 · {e}"), cx),
+                        Ok(_) => {
+                            self.toast(tr("已在终端打开工作区", "Workspace opened in Terminal"), cx)
+                        }
+                        Err(e) => {
+                            self.toast(trf!("无法打开终端 · {e}", "Cannot open Terminal · {e}"), cx)
+                        }
                     }
                 } else {
-                    self.toast("请先关联工作区", cx);
+                    self.toast(tr("请先关联工作区", "Bind a workspace first"), cx);
                 }
             }
             PaletteAction::CopyCli => {
@@ -418,11 +482,11 @@ impl Reader {
                 let folder_only = self.book.as_ref().is_some_and(|b| b.ephemeral);
                 let cmd = cli_command(ws, folder_only);
                 cx.write_to_clipboard(ClipboardItem::new_string(cmd.clone()));
-                self.toast(format!("已复制：{cmd}"), cx);
+                self.toast(trf!("已复制：{cmd}", "Copied: {cmd}"), cx);
             }
             PaletteAction::OpenPicker => self.choose(cx),
             PaletteAction::ImportExternal => self.open_integrations(cx),
-            PaletteAction::Onboarding => self.open_onboarding(onboarding::Lang::Zh),
+            PaletteAction::Onboarding => self.open_onboarding(),
             PaletteAction::BindWorkspace => self.bind_workspace(cx),
             PaletteAction::BrowseWorkspace(root) => self.open_folder(root, cx),
             PaletteAction::RefreshWorkspace(root) => self.set_workspace(Some(root), cx),
@@ -448,7 +512,7 @@ impl Reader {
             PaletteAction::CopyCurrentPath => {
                 if let Some(path) = self.current_copy_path() {
                     cx.write_to_clipboard(ClipboardItem::new_string(path));
-                    self.toast("已复制当前文件路径", cx);
+                    self.toast(tr("已复制当前文件路径", "Current file path copied"), cx);
                 }
             }
             PaletteAction::Undo => self.undo(false, cx),
@@ -465,6 +529,8 @@ impl Reader {
                 }
             }
             PaletteAction::DisplayDialog => self.dialog(Dialog::Display),
+            PaletteAction::Settings => self.dialog(Dialog::Settings(Section::General)),
+            PaletteAction::Updates => self.dialog(Dialog::Settings(Section::Updates)),
             PaletteAction::Quit => {
                 if self.persist(cx) {
                     cx.quit();
@@ -481,7 +547,13 @@ impl Reader {
         let exe = match std::env::current_exe() {
             Ok(p) => p,
             Err(e) => {
-                self.toast(format!("无法定位当前程序 · {e}"), cx);
+                self.toast(
+                    trf!(
+                        "无法定位当前程序 · {e}",
+                        "Cannot locate the running app · {e}"
+                    ),
+                    cx,
+                );
                 return;
             }
         };
@@ -496,7 +568,7 @@ impl Reader {
         };
         match Command::new(exe).args(args).spawn() {
             Ok(_) => cx.quit(),
-            Err(e) => self.toast(format!("重启失败 · {e}"), cx),
+            Err(e) => self.toast(trf!("重启失败 · {e}", "Relaunch failed · {e}"), cx),
         }
     }
 
@@ -579,9 +651,13 @@ impl Reader {
                             .gap_0p5()
                             .when(items.is_empty(), |el| {
                                 el.child(
-                                    label("没有匹配的命令", p.weak, 13.)
-                                        .px_3()
-                                        .py_3(),
+                                    label(
+                                        tr("没有匹配的命令", "No matching commands"),
+                                        p.weak,
+                                        13.,
+                                    )
+                                    .px_3()
+                                    .py_3(),
                                 )
                             })
                             .children(items.into_iter().enumerate().map(|(i, item)| {

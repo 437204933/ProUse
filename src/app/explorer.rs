@@ -93,6 +93,9 @@ pub(super) enum Glyph {
     Sidebar,
     CollapseLeft,
     Zen,
+    Globe,
+    Look,
+    Keyboard,
 }
 pub(super) fn glyph(kind: Glyph, ink: Hsla) -> impl IntoElement {
     canvas(
@@ -100,6 +103,16 @@ pub(super) fn glyph(kind: Glyph, ink: Hsla) -> impl IntoElement {
         move |bounds, _, window, _| {
             let mut pen = PathBuilder::stroke(px(1.05));
             let xy = |x: f32, y: f32| point(bounds.origin.x + px(x), bounds.origin.y + px(y));
+            // A circle from two half arcs, as in the Find lens.
+            let ring = |pen: &mut PathBuilder, r: f32| {
+                let k = r * 4. / 3.;
+                pen.move_to(xy(8. + r, 8.));
+                pen.cubic_bezier_to(xy(8. - r, 8.), xy(8. + r, 8. + k), xy(8. - r, 8. + k));
+                pen.cubic_bezier_to(xy(8. + r, 8.), xy(8. - r, 8. - k), xy(8. + r, 8. - k));
+            };
+            if matches!(kind, Glyph::Globe | Glyph::Look) {
+                ring(&mut pen, 6.);
+            }
             let mut line = |points: &[(f32, f32)]| {
                 pen.move_to(xy(points[0].0, points[0].1));
                 for &(x, y) in &points[1..] {
@@ -192,6 +205,26 @@ pub(super) fn glyph(kind: Glyph, ink: Hsla) -> impl IntoElement {
                     line(&[(10., 2.), (14., 2.), (14., 6.)]);
                     line(&[(14., 10.), (14., 14.), (10., 14.)]);
                     line(&[(6., 14.), (2., 14.), (2., 10.)]);
+                }
+                Glyph::Globe => {
+                    line(&[(2., 8.), (14., 8.)]);
+                    for x in [4.4, 11.6] {
+                        pen.move_to(xy(8., 2.));
+                        pen.cubic_bezier_to(xy(8., 14.), xy(x, 2.), xy(x, 14.));
+                    }
+                }
+                Glyph::Look => {
+                    line(&[(8., 2.), (8., 14.)]);
+                    line(&[(8., 5.), (13.2, 5.)]);
+                    line(&[(8., 8.), (14., 8.)]);
+                    line(&[(8., 11.), (13.2, 11.)]);
+                }
+                Glyph::Keyboard => {
+                    line(&[(1.5, 4.), (14.5, 4.), (14.5, 12.), (1.5, 12.), (1.5, 4.)]);
+                    for x in [4., 6.7, 9.3, 12.] {
+                        line(&[(x - 0.5, 6.8), (x + 0.5, 6.8)]);
+                    }
+                    line(&[(5., 9.5), (11., 9.5)]);
                 }
             }
             if let Ok(path) = pen.build() {
@@ -579,18 +612,18 @@ impl Reader {
                 .as_ref()
                 .and_then(|w| w.root.file_name())
                 .and_then(|s| s.to_str())
-                .unwrap_or("全部改动")
+                .unwrap_or(tr("全部改动", "All changes"))
                 .to_string()
         } else if ex.checkpoint.is_some() {
-            "检查点".into()
+            tr("检查点", "Checkpoint").into()
         } else {
-            "改动文件".into()
+            tr("改动文件", "Changed files").into()
         };
         let actions = [
-            (Glyph::Find, "按路径查找  ⌘F"),
-            (Glyph::Fold, "全部折叠或展开"),
-            (Glyph::Refresh, "刷新工作区"),
-            (Glyph::More, "文件树选项"),
+            (Glyph::Find, tr("按路径查找  ⌘F", "Find by path  ⌘F")),
+            (Glyph::Fold, tr("全部折叠或展开", "Collapse or expand all")),
+            (Glyph::Refresh, tr("刷新工作区", "Refresh workspace")),
+            (Glyph::More, tr("文件树选项", "File tree options")),
         ];
         let count = ex.rows.len();
         let body = uniform_list(
@@ -668,7 +701,10 @@ impl Reader {
                                             v.set_workspace(Some(path), cx);
                                         } else {
                                             v.explorer.invalidate();
-                                            v.toast("已刷新当前改动", cx);
+                                            v.toast(
+                                                tr("已刷新当前改动", "Current changes refreshed"),
+                                                cx,
+                                            );
                                         }
                                     }
                                     _ => v.dialog(Dialog::Tree),
@@ -689,7 +725,7 @@ impl Reader {
             .when(ex.checkpoint.is_some(), |el| {
                 el.child(self.btn(
                     "clear-checkpoint",
-                    "‹ 功能全部文件",
+                    tr("‹ 功能全部文件", "‹ All feature files"),
                     Kind::Link,
                     cx,
                     |v, _, _| {
@@ -701,7 +737,7 @@ impl Reader {
             .when(self.only_unread, |el| {
                 el.child(self.btn(
                     "clear-unread",
-                    "仅未读   ×",
+                    tr("仅未读   ×", "Unread only   ×"),
                     Kind::Link,
                     cx,
                     |v, _, _| {
@@ -715,9 +751,9 @@ impl Reader {
                 el.child(
                     label(
                         if self.browse.scanning() {
-                            "读取目录中…"
+                            tr("读取目录中…", "Reading folder…")
                         } else {
-                            "没有匹配的文件"
+                            tr("没有匹配的文件", "No matching files")
                         },
                         p.weak,
                         12.,

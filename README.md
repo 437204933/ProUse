@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/437204933/ProUse/releases/latest">下载 macOS 版</a> ·
+  <a href="https://github.com/LvEunjung/ProUse/releases/latest">下载 macOS 版</a> ·
   <a href="docs/prouse/UI_SPEC.md">界面导览</a> ·
   <a href="skills/prouse/SKILL.md">分组技能</a> ·
   <a href="CONTRIBUTING.md">参与贡献</a> ·
@@ -28,7 +28,7 @@ ProUse 是一款面向 macOS 的只读代码评审阅读器。它先把一次改
 把下面这段话直接复制发给你的 Coding Agent（如 Codex、Claude Code、Gemini CLI 等），它会自动帮你安装 `ProUse.app`、`prouse` 命令行和 `$prouse` 技能：
 
 ```text
-请帮我安装 ProUse 和对应的 Agent 技能（仓库：https://github.com/437204933/ProUse）。
+请帮我安装 ProUse 和对应的 Agent 技能（仓库：https://github.com/LvEunjung/ProUse）。
 1. 查看最新 GitHub Release，下载适用于 Apple Silicon 的 ProUse.app（放入 /Applications）和 prouse 命令（放入 ~/.local/bin/prouse 并 chmod +x）；若无法下载，则在本地克隆仓库并按 README 构建。
 2. 将仓库中的 skills/prouse 目录安装到我的 Agent Skills 目录，完成后验证 `which prouse` 并告诉我如何使用 `$prouse`。
 ```
@@ -39,11 +39,11 @@ ProUse 是一款面向 macOS 的只读代码评审阅读器。它先把一次改
 $prouse 把 [CR 链接或版本范围] 按需求整理成少量功能点，每项写一句话，细节放进检查点。在当前项目的 .prouse/ 生成草稿并打开预览。保留只看功能改动，等我自己开始阅读。
 ```
 
-> 应用首次启动时会打开中英双语的「新手引导」（支持随时在首页、「更多」或 `⌘⇧P` 中重开），内含上述 Prompt 的一键复制按钮和快捷键速查。
+> 应用首次启动时会打开中英双语的「新手引导」（支持随时在首页、「更多」或 `⌘⇧P` 中重开），内含上述 Prompt 的一键复制按钮和快捷键速查。引导右上角的 `中文 / EN` 同时切换整个界面的语言，之后可随时在「设置」（`⌘,`）中更改。
 
 ## 先试一分钟
 
-从 [GitHub Releases](https://github.com/437204933/ProUse/releases/latest) 下载 Apple Silicon 版 DMG，打开后把 `ProUse.app` 拖到「应用程序」再启动（0.6.1 及更早版本为 ZIP，解压后同样移入「应用程序」）。应用采用本机临时签名，未经 Apple 公证；若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
+从 [GitHub Releases](https://github.com/LvEunjung/ProUse/releases/latest) 下载 Apple Silicon 版 DMG，打开后把 `ProUse.app` 拖到「应用程序」再启动（0.6.1 及更早版本为 ZIP，解压后同样移入「应用程序」）。应用采用本机临时签名，未经 Apple 公证；若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
 
 1. 在首页点「试读示例」。商品搜索案例包含 3 个功能点，每个只有一句话简介，点击「开始阅读」。
 2. 左侧选「搜索与结果浏览」，右侧会列出 6 个改动文件。点中间第一条检查点，文件树会缩小到搜索入口与历史记录两个文件，并定位到对应逻辑。
@@ -63,6 +63,7 @@ $prouse 把 [CR 链接或版本范围] 按需求整理成少量功能点，每�
 | Diff 缩略图 | 双栏右侧竖条总览删改与高亮命中，支持点击和拖动定位 |
 | 收起功能点 / 禅模式 | `⌘B` 收起左侧功能点；`⌘⇧↩` 进入全屏看 Diff 禅模式（`Esc` 退出） |
 | 命令面板 | `⌘⇧P`（重开 ProUse、在终端打开工作区、复制 `prouse` 命令、导入 Orca / Herdr、新手引导、切换主题字号等） |
+| 设置 | `⌘,`（或首页、「更多」、`⌘⇧P`）打开分区设置：通用（界面语言 中文 / English）、外观（主题与代码字号）、快捷键速查、更新（点击「检查更新」查询最新版本，有新版本时可下载并安装，重启后生效） |
 | 文件夹直开模式 | `⌘O` 选无草稿文件夹直接浏览，或终端执行 `prouse --workspace .` |
 | 从 Orca / Herdr 导入 | 首页「从 Orca / Herdr 导入」、「更多」或 `⌘⇧P` 只读扫描本机 Orca 仓库/Worktree 与 Herdr 最近工作区/活跃终端 |
 | 已读自动折叠 | 某个文件夹内全部追踪文件标为已读后自动收起；共享文件同步计数，左侧功能点仅在全部读完时打勾 |
@@ -139,4 +140,4 @@ swift tools/verify_frames.swift
 
 ## 安全与使用边界
 
-应用离线只读本地阅读包、已关联工作区，以及用户主动点击时的 Orca / Herdr 工作区列表；不调用模型或代码托管平台，不执行被审查代码，不修改业务仓库、Orca / Herdr 状态、发评论或合入。工作区索引仅从所选根目录向下读取 `.gitignore` 与 `.ignore`，跳过符号链接、`.prouse`、常见依赖目录和常见敏感文件名（如 `.env.local`、`.netrc`、`.ssh/`、密钥备份等）。
+应用离线只读本地阅读包、已关联工作区，以及用户主动点击时的 Orca / Herdr 工作区列表；不调用模型或代码托管平台，不执行被审查代码，唯一的联网行为是「设置 › 更新」中由你点击触发的检查更新与下载安装（只访问 GitHub 的发布页与安装包，不发送本机数据，只替换应用自身），不修改业务仓库、Orca / Herdr 状态、发评论或合入。工作区索引仅从所选根目录向下读取 `.gitignore` 与 `.ignore`，跳过符号链接、`.prouse`、常见依赖目录和常见敏感文件名（如 `.env.local`、`.netrc`、`.ssh/`、密钥备份等）。

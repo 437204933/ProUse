@@ -15,7 +15,8 @@ actions!(
         FindCode,
         Palette,
         ToggleSidebar,
-        ToggleZen
+        ToggleZen,
+        Settings
     ]
 );
 
@@ -57,7 +58,10 @@ fn main() {
     });
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
-        gpui_component::set_locale("zh-CN");
+        if let Some(lang) = Store::system().language() {
+            prouse::i18n::set_lang(lang);
+        }
+        app::apply_lang(cx);
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-w", Close, None),
@@ -67,21 +71,8 @@ fn main() {
             KeyBinding::new("cmd-shift-p", Palette, None),
             KeyBinding::new("cmd-b", ToggleSidebar, None),
             KeyBinding::new("cmd-shift-enter", ToggleZen, None),
+            KeyBinding::new("cmd-,", Settings, None),
         ]);
-        cx.set_menus(vec![Menu {
-            name: "ProUse".into(),
-            items: vec![
-                MenuItem::action("命令面板…", Palette),
-                MenuItem::action("打开工作区或草案…", Choose),
-                MenuItem::action("查找文件", Find),
-                MenuItem::action("搜索代码", FindCode),
-                MenuItem::action("收起 / 显示功能点", ToggleSidebar),
-                MenuItem::action("切换禅模式", ToggleZen),
-                MenuItem::separator(),
-                MenuItem::action("关闭窗口", Close),
-                MenuItem::action("退出 ProUse", Quit),
-            ],
-        }]);
         let display = cx
             .primary_display()
             .map(|d| d.bounds().size)
