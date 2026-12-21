@@ -43,7 +43,7 @@ $prouse 把 [CR 链接或版本范围] 按需求整理成少量功能点，每�
 
 ## 先试一分钟
 
-从 [GitHub Releases](https://github.com/437204933/ProUse/releases/latest) 下载 Apple Silicon 版 ZIP，解压后打开 `ProUse.app`。应用采用本机临时签名，未经 Apple 公证；若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
+从 [GitHub Releases](https://github.com/437204933/ProUse/releases/latest) 下载 Apple Silicon 版 DMG，打开后把 `ProUse.app` 拖到「应用程序」再启动（0.6.1 及更早版本为 ZIP，解压后同样移入「应用程序」）。应用采用本机临时签名，未经 Apple 公证；若系统拦截，核实来源后也可以[从源码构建](#构建与测试)。内置示例无需网络、账号或 Agent。
 
 1. 在首页点「试读示例」。商品搜索案例包含 3 个功能点，每个只有一句话简介，点击「开始阅读」。
 2. 左侧选「搜索与结果浏览」，右侧会列出 6 个改动文件。点中间第一条检查点，文件树会缩小到搜索入口与历史记录两个文件，并定位到对应逻辑。
@@ -113,6 +113,12 @@ cargo test --workspace --locked --offline
 python3 -B tools/bundle.py
 codesign --verify --deep --strict "dist/ProUse.app"
 open "dist/ProUse.app"
+```
+
+发行用的拖拽安装镜像（窗口由「访达」排版，首次运行需允许终端控制访达）：
+
+```sh
+python3 -B tools/dmg.py   # dist/ProUse-<版本>-macOS-<架构>.dmg
 ```
 
 原生双尺寸界面回归测试（需先运行一次 `cargo fetch`）：

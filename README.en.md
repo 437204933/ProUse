@@ -43,7 +43,7 @@ $prouse Organize [PR/CR link or commit range] into a few feature groups with a o
 
 ## Try It in One Minute
 
-Download the Apple Silicon ZIP from [GitHub Releases](https://github.com/437204933/ProUse/releases/latest), unzip, and launch `ProUse.app`. Builds are ad-hoc signed (not Apple-notarized); if Gatekeeper blocks launch, you can inspect the source and [build locally](#build-and-test). The built-in example works completely offline with no account or agent required.
+Download the Apple Silicon DMG from [GitHub Releases](https://github.com/437204933/ProUse/releases/latest), open it, drag `ProUse.app` onto Applications, and launch it from there (0.6.1 and earlier ship a ZIP: unzip, then move the app to Applications yourself). Builds are ad-hoc signed (not Apple-notarized); if Gatekeeper blocks launch, you can inspect the source and [build locally](#build-and-test). The built-in example works completely offline with no account or agent required.
 
 1. Click **Try Example** (`试读示例`). The sample search-and-favorites review contains 3 features with one-line summaries; click **Start Reading**.
 2. Select a feature on the left to filter the right-hand file tree. Click the first checkpoint to narrow the tree further and jump straight to the relevant lines.
@@ -107,6 +107,12 @@ cargo test --workspace --locked --offline
 python3 -B tools/bundle.py
 codesign --verify --deep --strict "dist/ProUse.app"
 open "dist/ProUse.app"
+```
+
+Build the drag-to-install disk image for a release (Finder lays out the window, so the first run asks to let your terminal control Finder):
+
+```sh
+python3 -B tools/dmg.py   # dist/ProUse-<version>-macOS-<arch>.dmg
 ```
 
 Run native dual-viewport UI frame checks:
