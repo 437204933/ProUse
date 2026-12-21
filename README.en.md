@@ -63,7 +63,7 @@ Download the Apple Silicon DMG from [GitHub Releases](https://github.com/4372049
 | Diff overview minimap | Vertical bar on the right edge of the diff showing deletions, additions, find hits, and selected word ticks; click or drag to scrub |
 | Collapse sidebar / Zen mode | `⌘B` toggles the left feature list; `⌘⇧↩` enters Zen fullscreen diff (`Esc` exits) |
 | Command palette | `⌘⇧P` to relaunch ProUse, open the workspace in Terminal, copy the `prouse` command, import from Orca / Herdr, open onboarding, or change theme/font size |
-| Settings | `⌘,` (or Home, More (`•••`), `⌘⇧P`) opens sectioned settings: General (interface language 中文 / English), Appearance (theme and code font size), and a keyboard shortcut reference |
+| Settings | `⌘,` (or Home, More (`•••`), `⌘⇧P`) opens sectioned settings: General (interface language 中文 / English), Appearance (theme and code font size), a keyboard shortcut reference, and Updates (click **Check for Updates** to look up the latest release; a new version downloads, installs, and takes effect after a restart) |
 | Folder-only browse mode | Open any folder without drafts via `⌘O` or `prouse --workspace .` |
 | Orca / Herdr import | Read-only scan of local Orca repos/worktrees and Herdr recent spaces / active terminals from Home, More (`•••`), or `⌘⇧P` |
 | Auto-collapse read folders | Folders collapse automatically when all tracked files inside are read; shared files stay synced while feature checkboxes only tick at 100% |
@@ -134,4 +134,4 @@ swift tools/verify_frames.swift
 
 ## Security & Scope Boundaries
 
-ProUse reads local review packages, bound workspaces, and (only when requested) local Orca / Herdr workspace lists in read-only mode. It never calls LLMs or hosting APIs, never executes reviewed code, and never modifies your repositories or Orca / Herdr state. Workspace indexing reads `.gitignore` / `.ignore` strictly downward from the chosen root and skips symlinks, `.prouse`, common dependency/cache directories, and common sensitive filenames (e.g., `.env.local`, `.netrc`, `.ssh/`, key backups).
+ProUse reads local review packages, bound workspaces, and (only when requested) local Orca / Herdr workspace lists in read-only mode. It never calls LLMs or hosting APIs, never executes reviewed code, uses the network only for the update check and install you start yourself in Settings › Updates (it reads the GitHub release page and installer, sends no local data, and replaces only the app itself), and never modifies your repositories or Orca / Herdr state. Workspace indexing reads `.gitignore` / `.ignore` strictly downward from the chosen root and skips symlinks, `.prouse`, common dependency/cache directories, and common sensitive filenames (e.g., `.env.local`, `.netrc`, `.ssh/`, key backups).

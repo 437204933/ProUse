@@ -15,4 +15,5 @@ pub mod navigation;
 pub mod resolve;
 pub mod storage;
 pub mod tree;
+pub mod update;
 pub mod workspace;

@@ -15,6 +15,7 @@ use prouse::{
     storage::*,
     trf,
     ui::*,
+    update,
     workspace::{self, Start, Workspace},
 };
 use std::{path::PathBuf, time::Duration};
@@ -72,6 +73,15 @@ pub fn apply_lang(cx: &mut App) {
         ],
     }]);
 }
+enum Upgrade {
+    Idle,
+    Checking,
+    Latest,
+    Found(update::Release),
+    Installing,
+    Ready,
+    Failed(String),
+}
 enum Opened {
     Choices(workspace::Drafts),
     Package(Box<Book>, Option<PathBuf>),
@@ -124,6 +134,7 @@ pub struct Reader {
     tree_handle: ScrollHandle,
     detail_handle: ScrollHandle,
     short: bool,
+    upgrade: Upgrade,
     #[cfg(feature = "qa")]
     hold_file: Option<async_channel::Receiver<()>>,
     #[cfg(feature = "qa")]
@@ -250,6 +261,7 @@ impl Reader {
             tree_handle: ScrollHandle::new(),
             detail_handle: ScrollHandle::new(),
             short: false,
+            upgrade: Upgrade::Idle,
             #[cfg(feature = "qa")]
             hold_file: None,
             #[cfg(feature = "qa")]
@@ -400,6 +412,43 @@ impl Reader {
             self.toast(format!("{e:#}"), cx);
         }
         cx.refresh_windows();
+    }
+    // Only an explicit click reaches the network.
+    fn check_update(&mut self, cx: &mut Context<Self>) {
+        self.upgrade = Upgrade::Checking;
+        let job = cx.background_executor().spawn(async { update::check() });
+        cx.spawn(async move |v, cx| {
+            let result = job.await;
+            let _ = v.update(cx, |v, cx| {
+                v.upgrade = match result {
+                    Ok(r) if update::newer(&r.version, update::CURRENT) => Upgrade::Found(r),
+                    Ok(_) => Upgrade::Latest,
+                    Err(e) => Upgrade::Failed(format!("{e:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Upgrade::Found(release) = std::mem::replace(&mut self.upgrade, Upgrade::Installing)
+        else {
+            return;
+        };
+        let job = cx
+            .background_executor()
+            .spawn(async move { update::install(&release) });
+        cx.spawn(async move |v, cx| {
+            let result = job.await;
+            let _ = v.update(cx, |v, cx| {
+                v.upgrade = match result {
+                    Ok(()) => Upgrade::Ready,
+                    Err(e) => Upgrade::Failed(format!("{e:#}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn dialog(&mut self, next: Dialog) {
         self.browse.pause_navigation();

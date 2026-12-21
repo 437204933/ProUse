@@ -27,6 +27,7 @@ pub(super) enum PaletteAction {
     SetFont(u8),
     DisplayDialog,
     Settings,
+    Updates,
     Quit,
 }
 
@@ -370,12 +371,22 @@ impl Reader {
         items.push(PaletteItem {
             label: tr("设置…", "Settings…").into(),
             detail: tr(
-                "语言、外观与代码字号",
-                "Language, appearance, and code font size",
+                "语言、外观、快捷键与更新",
+                "Language, appearance, shortcuts, and updates",
             ),
             shortcut: "⌘,",
             keywords: "settings preferences language display shezhi yuyan",
             action: PaletteAction::Settings,
+        });
+        items.push(PaletteItem {
+            label: tr("检查更新…", "Check for Updates…").into(),
+            detail: tr(
+                "查看当前版本并安装新版本",
+                "See the current version and install a new one",
+            ),
+            shortcut: "",
+            keywords: "update upgrade version release gengxin banben",
+            action: PaletteAction::Updates,
         });
         items.push(PaletteItem {
             label: tr("退出 ProUse", "Quit ProUse").into(),
@@ -519,6 +530,7 @@ impl Reader {
             }
             PaletteAction::DisplayDialog => self.dialog(Dialog::Display),
             PaletteAction::Settings => self.dialog(Dialog::Settings(Section::General)),
+            PaletteAction::Updates => self.dialog(Dialog::Settings(Section::Updates)),
             PaletteAction::Quit => {
                 if self.persist(cx) {
                     cx.quit();

@@ -72,6 +72,20 @@ pub(super) async fn exercise(ui: &Ui) {
     ui.capture("settings");
     ui.tap(("settings-section", 2usize));
     ui.capture("settings-keys");
+    // Opening Updates must not reach the network: only the button starts a check.
+    ui.tap(("settings-section", 3usize));
+    ui.read(|v, _| assert!(matches!(v.upgrade, Upgrade::Idle)));
+    ui.capture("settings-updates");
+    ui.act(|v, _, _| {
+        v.upgrade = Upgrade::Found(update::Release {
+            version: "9.9.9".into(),
+            asset: Some(String::new()),
+        })
+    });
+    ui.capture("settings-update-found");
+    ui.act(|v, _, _| v.upgrade = Upgrade::Ready);
+    ui.capture("settings-update-ready");
+    ui.act(|v, _, _| v.upgrade = Upgrade::Idle);
     ui.key("escape");
     ui.read(|v, _| assert!(v.dialog.is_none()));
     // Render integrations dialog with synthetic Orca/Herdr rows (no real host scan).

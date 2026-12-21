@@ -13,6 +13,7 @@ pub(super) enum Section {
     General,
     Look,
     Keys,
+    Updates,
 }
 type Field = Entity<InputState>;
 pub(super) enum Dialog {
@@ -1509,6 +1510,7 @@ impl Reader {
                             (Section::General, Glyph::Globe, tr("通用", "General")),
                             (Section::Look, Glyph::Look, tr("外观", "Appearance")),
                             (Section::Keys, Glyph::Keyboard, tr("快捷键", "Keyboard")),
+                            (Section::Updates, Glyph::Refresh, tr("更新", "Updates")),
                         ]
                         .into_iter()
                         .enumerate()
@@ -1631,6 +1633,123 @@ impl Reader {
                         for (key, desc) in onboarding::shortcuts() {
                             pane = pane.child(onboarding::shortcut_row(key, desc, p));
                         }
+                    }
+                    Section::Updates => {
+                        // After the swap this process still reports the old version, so a new check would offer the same update again.
+                        let busy = !matches!(
+                            self.upgrade,
+                            Upgrade::Idle
+                                | Upgrade::Latest
+                                | Upgrade::Found(_)
+                                | Upgrade::Failed(_)
+                        );
+                        pane = pane
+                            .child(strong(tr("当前版本", "Current version"), p.weak, 13.))
+                            .child(label(format!("ProUse {}", update::CURRENT), p.text, 14.))
+                            .child(row().child(self.btn(
+                                "check-update",
+                                if matches!(self.upgrade, Upgrade::Checking) {
+                                    tr("正在检查…", "Checking…")
+                                } else {
+                                    tr("检查更新", "Check for Updates")
+                                },
+                                if busy { Kind::Disabled } else { Kind::Normal },
+                                cx,
+                                |v, _, cx| v.check_update(cx),
+                            )));
+                        let page = |v: &Self, cx: &Context<Self>| {
+                            v.btn(
+                                "update-page",
+                                tr("打开下载页", "Open Download Page"),
+                                Kind::Normal,
+                                cx,
+                                |_, _, cx| cx.open_url(update::PAGE),
+                            )
+                        };
+                        match &self.upgrade {
+                            Upgrade::Idle | Upgrade::Checking => {}
+                            Upgrade::Latest => {
+                                pane = pane.child(label(
+                                    tr("已是最新版本", "You're up to date"),
+                                    p.good,
+                                    13.,
+                                ));
+                            }
+                            Upgrade::Found(release) => {
+                                pane = pane.child(
+                                    row()
+                                        .gap_3()
+                                        .child(strong(
+                                            trf!(
+                                                "发现新版本 {}",
+                                                "Version {} is available",
+                                                release.version
+                                            ),
+                                            p.accent,
+                                            13.,
+                                        ))
+                                        .child(if release.asset.is_some() {
+                                            self.btn(
+                                                "install-update",
+                                                tr("下载并安装", "Download and Install"),
+                                                Kind::Primary,
+                                                cx,
+                                                |v, _, cx| v.install_update(cx),
+                                            )
+                                        } else {
+                                            page(self, cx)
+                                        }),
+                                );
+                            }
+                            Upgrade::Installing => {
+                                pane = pane.child(label(
+                                    tr("正在下载并安装…", "Downloading and installing…"),
+                                    p.weak,
+                                    13.,
+                                ));
+                            }
+                            Upgrade::Ready => {
+                                pane = pane.child(
+                                    row()
+                                        .gap_3()
+                                        .child(strong(
+                                            tr("新版本已安装", "The new version is installed"),
+                                            p.good,
+                                            13.,
+                                        ))
+                                        .child(self.btn(
+                                            "restart-update",
+                                            tr("重启以完成更新", "Restart to Update"),
+                                            Kind::Primary,
+                                            cx,
+                                            |v, _, cx| v.relaunch(cx),
+                                        )),
+                                );
+                            }
+                            Upgrade::Failed(error) => {
+                                pane = pane
+                                    .child(
+                                        label(
+                                            trf!("更新失败 · {}", "Update failed · {}", error),
+                                            p.danger,
+                                            13.,
+                                        )
+                                        .line_height(px(20.)),
+                                    )
+                                    .child(row().child(page(self, cx)));
+                            }
+                        }
+                        pane = pane.child(
+                            label(
+                                tr(
+                                    "仅在点击时访问 GitHub，不发送任何本机数据。安装包校验通过后替换当前应用，重启后生效。",
+                                    "Contacts GitHub only when you click, and sends no local data. A verified installer replaces this app; restart to finish.",
+                                ),
+                                p.faint,
+                                12.5,
+                            )
+                            .line_height(px(20.)),
+                        );
                     }
                 }
                 // No cross-axis alignment: the nav rule spans the pane height.

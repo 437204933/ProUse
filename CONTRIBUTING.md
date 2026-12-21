@@ -5,7 +5,7 @@ Thanks for contributing to ProUse! Bug reports, UX ideas, and pull requests are 
 
 ## 设计与安全底线 / Core Invariants
 
-1. **只读边界 / Read-only by design**：应用不修改用户仓库、阅读包、Orca 或 Herdr 的任何状态；不调用外部模型或代码托管 API；不执行被审查代码。
+1. **只读边界 / Read-only by design**：应用不修改用户仓库、阅读包、Orca 或 Herdr 的任何状态；不调用外部模型或代码托管 API；不执行被审查代码。唯一的联网行为是「设置 › 更新」里由用户点击触发的检查与下载安装（只访问 GitHub 的发布页与安装包，不发送本机数据，只替换应用自身）。
 2. **内存安全 / Memory safety**：`src/main.rs` 启用 `#![forbid(unsafe_code)]`，请勿引入 `unsafe`。
 3. **离线可复现构建 / Offline reproducible builds**：尽量保持零新增重型依赖，改动后需通过 `cargo test --offline --locked`。新增依赖前请先在 Issue 或 PR 中说明理由与许可。
 4. **隐私与脱敏 / No private data**：测试、示例、截图和文档中严禁出现真实仓库路径、内部域名、令牌或公司项目名。
